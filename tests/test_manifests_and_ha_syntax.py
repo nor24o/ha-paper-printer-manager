@@ -44,7 +44,6 @@ def test_addon_config_yaml_contains_required_keys() -> None:
         ROOT / "repository.yaml",
         ROOT / "docker-compose.yml",
         ROOT / "paper_printer_manager" / "config.yaml",
-        ROOT / "paper_printer_manager" / "build.yaml",
         ROOT / "custom_components" / "paper_printer_manager" / "services.yaml",
     ]
     for path in yaml_files:

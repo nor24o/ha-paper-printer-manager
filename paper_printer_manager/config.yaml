@@ -1,12 +1,11 @@
 name: "Paper Printer Manager"
-version: "1.0.0"
+version: "1.0.1"
 slug: "paper_printer_manager"
 description: "Central Print & Scan Manager for Brother DCP-L2550DN with native Android/Mopria/AirPrint discovery, Tailscale remote printing, job history/archival, and exposed scans browser."
 url: "https://github.com/nor24o/ha-paper-printer-manager"
 arch:
   - aarch64
   - amd64
-  - armv7
 init: false
 startup: application
 boot: auto
