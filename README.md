@@ -45,8 +45,8 @@ A complete **Home Assistant Add-on** + **Companion Home Assistant Integration** 
 3. Refresh the Add-on Store, open **Paper Printer Manager**, and click **Install**.
 4. **Configure** in the **Configuration** tab:
    - Set `printer_host` to your Brother DCP-L2550DN IP address (e.g., `192.168.1.50`).
-   - Optionally set `scans_dir` (`/share/scans` or `/media/scans`).
-   - Adjust FTP credentials (`ftp_username` / `ftp_password`) if you want to use the Brother's physical Scan-to-FTP button.
+   - **If your scans live on an external FTP server:** set `scans_storage_mode: remote_ftp`, enter `remote_ftp_host` (complete server IP), `remote_ftp_port` (usually `21`), `remote_ftp_username`, `remote_ftp_password`, and `remote_ftp_dir` (e.g., `/scans`).
+   - **If you want HA to store scans locally:** leave `scans_storage_mode: local`, choose `scans_dir` (`/share/scans` or `/media/scans`), and optionally adjust the embedded FTP receiver credentials (`ftp_username` / `ftp_password`).
 5. Click **Start** and toggle **Show in sidebar** (`Print Manager`).
 
 ### Option 2: Standalone Docker Compose (HA Container / Linux Host)

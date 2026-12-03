@@ -1,5 +1,5 @@
 name: "Paper Printer Manager"
-version: "1.0.1"
+version: "1.1.0"
 slug: "paper_printer_manager"
 description: "Central Print & Scan Manager for Brother DCP-L2550DN with native Android/Mopria/AirPrint discovery, Tailscale remote printing, job history/archival, and exposed scans browser."
 url: "https://github.com/nor24o/ha-paper-printer-manager"
@@ -33,7 +33,15 @@ options:
   escl_enabled: true
   escl_scheme: "http"
   escl_port: 80
+  scans_storage_mode: "local"
   scans_dir: "/share/scans"
+  remote_ftp_host: ""
+  remote_ftp_port: 21
+  remote_ftp_username: ""
+  remote_ftp_password: ""
+  remote_ftp_dir: "/"
+  remote_ftp_tls: false
+  remote_ftp_passive: true
   ftp_enabled: true
   ftp_port: 2121
   ftp_username: "scanner"
@@ -60,7 +68,15 @@ schema:
   escl_enabled: bool
   escl_scheme: "list(http|https)"
   escl_port: "int(1,65535)"
+  scans_storage_mode: "list(local|remote_ftp)"
   scans_dir: str
+  remote_ftp_host: str?
+  remote_ftp_port: "int(1,65535)"
+  remote_ftp_username: str?
+  remote_ftp_password: password?
+  remote_ftp_dir: str
+  remote_ftp_tls: bool
+  remote_ftp_passive: bool
   ftp_enabled: bool
   ftp_port: "int(1,65535)"
   ftp_username: str

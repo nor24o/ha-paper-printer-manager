@@ -298,8 +298,8 @@
       <section class="card">
         <div class="card-header wrap">
           <div>
-            <h2>Exposed Scans Folder</h2>
-            <p class="card-desc">Directory: <code id="scansDirPath">/share/scans</code></p>
+            <h2>Exposed Scans Folder <span id="scansStorageBadge" class="status-pill status-idle">Local</span></h2>
+            <p class="card-desc">Location: <code id="scansDirPath">/share/scans</code></p>
           </div>
           <div class="filters-bar">
             <input type="search" id="scansSearch" placeholder="Filter scans..." />
@@ -309,6 +309,7 @@
               <option value="name">Name (A–Z)</option>
               <option value="size">Largest First</option>
             </select>
+            <button id="btnRefreshScans" class="btn btn-ghost btn-sm" title="Refresh scans listing">↻ Refresh</button>
             <button id="btnDownloadZip" class="btn btn-secondary btn-sm hidden">⬇ Download ZIP (<span id="zipCount">0</span>)</button>
           </div>
         </div>

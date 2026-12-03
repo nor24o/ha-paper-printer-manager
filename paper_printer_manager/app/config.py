@@ -145,7 +145,15 @@ class AppConfig:
     escl_enabled: bool = True
     escl_scheme: str = "http"
     escl_port: int = 80
+    scans_storage_mode: str = "local"
     scans_dir: Path = field(default_factory=lambda: Path("/share/scans"))
+    remote_ftp_host: str = ""
+    remote_ftp_port: int = 21
+    remote_ftp_username: str = ""
+    remote_ftp_password: str = ""
+    remote_ftp_dir: str = "/"
+    remote_ftp_tls: bool = False
+    remote_ftp_passive: bool = True
     data_dir: Path = field(default_factory=lambda: Path("/data"))
     ftp_enabled: bool = True
     ftp_port: int = 2121
@@ -189,6 +197,10 @@ class AppConfig:
     @property
     def escl_base_url(self) -> str:
         return f"{self.escl_scheme}://{self.printer_host}:{self.escl_port}/eSCL"
+
+    @property
+    def use_remote_ftp_scans(self) -> bool:
+        return self.scans_storage_mode == "remote_ftp"
 
     @property
     def db_path(self) -> Path:
@@ -259,7 +271,15 @@ class AppConfig:
             escl_enabled=_parse_bool(get_val("escl_enabled", True), True),
             escl_scheme=str(get_val("escl_scheme", "http")).strip().lower() or "http",
             escl_port=_parse_int(get_val("escl_port", 80), 80),
+            scans_storage_mode=str(get_val("scans_storage_mode", "local")).strip().lower() or "local",
             scans_dir=scans_dir,
+            remote_ftp_host=str(get_val("remote_ftp_host", "")).strip(),
+            remote_ftp_port=_parse_int(get_val("remote_ftp_port", 21), 21),
+            remote_ftp_username=str(get_val("remote_ftp_username", "")).strip(),
+            remote_ftp_password=str(get_val("remote_ftp_password", "")),
+            remote_ftp_dir=str(get_val("remote_ftp_dir", "/")).strip() or "/",
+            remote_ftp_tls=_parse_bool(get_val("remote_ftp_tls", False), False),
+            remote_ftp_passive=_parse_bool(get_val("remote_ftp_passive", True), True),
             data_dir=data_dir,
             ftp_enabled=_parse_bool(get_val("ftp_enabled", True), True),
             ftp_port=_parse_int(get_val("ftp_port", 2121), 2121),

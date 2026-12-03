@@ -23,6 +23,7 @@ from .escl_scanner import EsclScannerClient
 from .ftp_receiver import FtpScanReceiver
 from .ha_notifier import HomeAssistantNotifier
 from .mdns_manager import ZeroconfFallbackBroadcaster
+from .remote_ftp_scans import RemoteFtpScansManager
 from .scans_manager import ScansManager
 
 logger = logging.getLogger(__name__)
@@ -100,7 +101,19 @@ class ManagerContext:
         self.ha = HomeAssistantNotifier(cfg.supervisor_token)
         self.cups = CupsPrintManager(cfg, self.db, event_callback=self.on_event)
         self.escl = EsclScannerClient(cfg)
-        self.scans = ScansManager(cfg.scans_dir, cfg.thumbnails_dir)
+        if cfg.use_remote_ftp_scans:
+            self.scans: ScansManager | RemoteFtpScansManager = RemoteFtpScansManager(
+                host=cfg.remote_ftp_host,
+                port=cfg.remote_ftp_port,
+                username=cfg.remote_ftp_username,
+                password=cfg.remote_ftp_password,
+                remote_dir=cfg.remote_ftp_dir,
+                use_tls=cfg.remote_ftp_tls,
+                passive=cfg.remote_ftp_passive,
+                thumbnails_dir=cfg.thumbnails_dir,
+            )
+        else:
+            self.scans = ScansManager(cfg.scans_dir, cfg.thumbnails_dir)
         self.zeroconf = ZeroconfFallbackBroadcaster(cfg)
         self.ftp: FtpScanReceiver | None = None
         self.escl_status: dict[str, Any] = {
@@ -125,11 +138,14 @@ class ManagerContext:
         await self.db.connect()
         await self.cups.initialize()
         # Prime scan detector baseline
-        self.scans.detect_new_scans()
+        try:
+            await asyncio.to_thread(self.scans.detect_new_scans)
+        except Exception as exc:
+            logger.warning("Initial scans index check failed: %s", exc)
 
         if self.start_background:
             loop = asyncio.get_running_loop()
-            if self.cfg.ftp_enabled:
+            if self.cfg.ftp_enabled and not self.cfg.use_remote_ftp_scans:
                 self.ftp = FtpScanReceiver(self.cfg, loop, on_scan_received=self.on_ftp_scan_received)
                 self.ftp.start()
             await self.zeroconf.start()
@@ -182,9 +198,10 @@ class ManagerContext:
                 pass
 
     async def _scans_watch_loop(self) -> None:
+        interval = max(12.0, float(self.cfg.poll_interval_seconds)) if self.cfg.use_remote_ftp_scans else 5.0
         while not self._stop_event.is_set():
             try:
-                new_items = self.scans.detect_new_scans()
+                new_items = await asyncio.to_thread(self.scans.detect_new_scans)
                 for item in new_items:
                     await self.db.log_activity(
                         "scan",
@@ -195,7 +212,7 @@ class ManagerContext:
             except Exception as exc:
                 logger.debug("Scans watch error: %s", exc)
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
 
@@ -233,15 +250,31 @@ class ManagerContext:
                 if self.cfg.avahi_active
                 else ("zeroconf" if self.zeroconf.active else "inactive")
             ),
-            "ftp": {
-                "enabled": self.cfg.ftp_enabled,
-                "running": bool(self.ftp and self.ftp.running),
-                "port": self.cfg.ftp_port,
-                "host": lan_ip,
-                "username": self.cfg.ftp_username,
-                "scans_dir": str(self.cfg.scans_dir),
-                "error": self.ftp.error if self.ftp else None,
-            },
+            "ftp": (
+                {
+                    "mode": "remote_ftp",
+                    "enabled": True,
+                    "running": bool(self.scans.storage_info().get("connected")),
+                    "port": self.cfg.remote_ftp_port,
+                    "host": self.cfg.remote_ftp_host,
+                    "username": self.cfg.remote_ftp_username or "anonymous",
+                    "scans_dir": self.cfg.remote_ftp_dir,
+                    "tls": self.cfg.remote_ftp_tls,
+                    "passive": self.cfg.remote_ftp_passive,
+                    "error": self.scans.storage_info().get("error"),
+                }
+                if self.cfg.use_remote_ftp_scans
+                else {
+                    "mode": "local_receiver",
+                    "enabled": self.cfg.ftp_enabled,
+                    "running": bool(self.ftp and self.ftp.running),
+                    "port": self.cfg.ftp_port,
+                    "host": lan_ip,
+                    "username": self.cfg.ftp_username,
+                    "scans_dir": str(self.cfg.scans_dir),
+                    "error": self.ftp.error if self.ftp else None,
+                }
+            ),
         }
 
 
@@ -327,7 +360,8 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
     @app.get("/api/status", dependencies=[Depends(verify_access)])
     async def get_status() -> dict[str, Any]:
         stats = await ctx.db.get_stats(ctx.cfg.archive_dir)
-        scans = ctx.scans.list_scans(sort="newest")
+        scans = await asyncio.to_thread(ctx.scans.list_scans, sort="newest")
+        storage = ctx.scans.storage_info()
         return {
             "version": __version__,
             "printer": ctx.cups.hardware_status,
@@ -336,7 +370,8 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             "scans_summary": {
                 "count": len(scans),
                 "latest": scans[0] if scans else None,
-                "scans_dir": str(ctx.cfg.scans_dir),
+                "scans_dir": ctx.scans.location_label,
+                "storage": storage,
             },
             "connection": ctx.build_connection_info(),
             "archive": {
@@ -351,7 +386,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         """Compact state payload consumed by the companion Home Assistant custom integration."""
         stats = await ctx.db.get_stats(ctx.cfg.archive_dir)
         latest_job = await ctx.db.get_latest_job()
-        scans = ctx.scans.list_scans(sort="newest")
+        scans = await asyncio.to_thread(ctx.scans.list_scans, sort="newest")
         latest_scan = scans[0] if scans else None
         hw = ctx.cups.hardware_status
         conn = ctx.build_connection_info()
@@ -614,37 +649,39 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         )
 
     # ------------------------------------------------------------------
-    # Scans Folder Exposure & Remote AirScan/eSCL Triggering
+    # Scans Folder Exposure (Local or Remote FTP) & Remote AirScan/eSCL
     # ------------------------------------------------------------------
     @app.get("/api/scans", dependencies=[Depends(verify_access)])
     async def list_scans(
         search: str | None = Query(default=None),
         sort: str = Query(default="newest"),
+        refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
-        items = ctx.scans.list_scans(search=search, sort=sort)
+        items = await asyncio.to_thread(ctx.scans.list_scans, search=search, sort=sort, force_refresh=refresh)
         return {
             "scans": items,
             "count": len(items),
-            "scans_dir": str(ctx.cfg.scans_dir),
+            "scans_dir": ctx.scans.location_label,
+            "storage": ctx.scans.storage_info(),
             "scanner": ctx.escl_status,
         }
 
     @app.get("/api/scans/latest", dependencies=[Depends(verify_access)])
     async def latest_scan() -> dict[str, Any]:
-        latest = ctx.scans.get_latest_scan()
+        latest = await asyncio.to_thread(ctx.scans.get_latest_scan)
         return {"latest": latest}
 
     @app.get("/api/scans/status", dependencies=[Depends(verify_access)])
     async def scanner_status() -> dict[str, Any]:
         ctx.escl_status = await ctx.escl.get_status()
         caps = await ctx.escl.get_capabilities()
-        return {"status": ctx.escl_status, "capabilities": caps}
+        return {"status": ctx.escl_status, "capabilities": caps, "storage": ctx.scans.storage_info()}
 
     @app.post("/api/scans/trigger", dependencies=[Depends(verify_access)])
     async def trigger_scan(body: TriggerScanRequest) -> dict[str, Any]:
         try:
-            result = await ctx.escl.scan_to_directory(
-                ctx.cfg.scans_dir,
+            result = await ctx.escl.scan_to_storage(
+                ctx.scans,
                 source=body.source,
                 dpi=body.dpi,
                 color_mode=body.color_mode,
@@ -653,7 +690,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
                 prefix=body.prefix,
             )
             # Update watcher baseline so it doesn't double-fire
-            ctx.scans.detect_new_scans()
+            await asyncio.to_thread(ctx.scans.detect_new_scans)
             await ctx.db.log_activity(
                 "scan",
                 f"Scanned {result['pages']} page(s) from {result['source']} -> {result['primary_file']}",
@@ -665,29 +702,39 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get("/api/scans/file/{rel_path:path}", dependencies=[Depends(verify_access)])
-    async def get_scan_file(rel_path: str, download: bool = Query(default=False)) -> FileResponse:
+    async def get_scan_file(rel_path: str, download: bool = Query(default=False)) -> Response:
+        disposition = "attachment" if download else "inline"
         try:
-            fpath, entry = ctx.scans.get_file(rel_path)
+            if isinstance(ctx.scans, ScansManager):
+                fpath, entry = ctx.scans.get_file(rel_path)
+                return FileResponse(
+                    fpath,
+                    media_type=entry["mime_type"],
+                    headers={"Content-Disposition": f'{disposition}; filename="{entry["name"]}"'},
+                )
+            data, entry = await asyncio.to_thread(ctx.scans.read_file_bytes, rel_path)
+            return Response(
+                content=data,
+                media_type=entry["mime_type"],
+                headers={"Content-Disposition": f'{disposition}; filename="{entry["name"]}"'},
+            )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-        disposition = "attachment" if download else "inline"
-        return FileResponse(
-            fpath,
-            media_type=entry["mime_type"],
-            headers={"Content-Disposition": f'{disposition}; filename="{entry["name"]}"'},
-        )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.get("/api/scans/thumb/{rel_path:path}", dependencies=[Depends(verify_access)])
     async def get_scan_thumbnail(rel_path: str) -> FileResponse:
         try:
-            thumb = ctx.scans.get_or_create_thumbnail(rel_path)
+            thumb = await asyncio.to_thread(ctx.scans.get_or_create_thumbnail, rel_path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         if not thumb:
             raise HTTPException(status_code=404, detail="Thumbnail unavailable")
         return FileResponse(thumb, media_type="image/jpeg")
@@ -695,7 +742,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
     @app.post("/api/scans/rename", dependencies=[Depends(verify_access)])
     async def rename_scan(body: RenameScanRequest) -> dict[str, Any]:
         try:
-            entry = ctx.scans.rename_file(body.rel_path, body.new_name)
+            entry = await asyncio.to_thread(ctx.scans.rename_file, body.rel_path, body.new_name)
             await ctx.db.log_activity("scan", f"Renamed scan '{body.rel_path}' -> '{entry['rel_path']}'")
             return {"ok": True, "scan": entry}
         except PermissionError as exc:
@@ -704,26 +751,32 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, FileExistsError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.delete("/api/scans/file/{rel_path:path}", dependencies=[Depends(verify_access)])
     async def delete_scan(rel_path: str) -> dict[str, Any]:
         try:
-            deleted = ctx.scans.delete_file(rel_path)
+            deleted = await asyncio.to_thread(ctx.scans.delete_file, rel_path)
             await ctx.db.log_activity("scan", f"Deleted scan '{deleted['rel_path']}'")
             return {"ok": True, "deleted": deleted}
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/scans/zip", dependencies=[Depends(verify_access)])
     async def zip_scans(body: ZipScansRequest) -> Response:
         try:
-            zip_bytes = ctx.scans.build_zip(body.rel_paths)
+            zip_bytes = await asyncio.to_thread(ctx.scans.build_zip, body.rel_paths)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         return Response(
             content=zip_bytes,
             media_type="application/zip",
@@ -733,15 +786,17 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
     @app.post("/api/scans/print", dependencies=[Depends(verify_access)])
     async def print_scan(request: Request, body: PrintScanRequest) -> dict[str, Any]:
         try:
-            fpath, entry = ctx.scans.get_file(body.rel_path)
+            raw_bytes, entry = await asyncio.to_thread(ctx.scans.read_file_bytes, body.rel_path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         try:
             job = await ctx.cups.submit_print_job(
-                fpath.read_bytes(),
+                raw_bytes,
                 title=f"Scan: {entry['name']}",
                 filename=entry["name"],
                 source="scan_reprint",

@@ -34,6 +34,25 @@ class ScansManager:
         self.scans_dir.mkdir(parents=True, exist_ok=True)
         self.thumbnails_dir.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def location_label(self) -> str:
+        return str(self.scans_dir)
+
+    def storage_info(self) -> dict[str, Any]:
+        return {
+            "mode": "local",
+            "location": str(self.scans_dir),
+            "connected": True,
+            "error": None,
+        }
+
+    def read_file_bytes(self, rel_path: str) -> tuple[bytes, dict[str, Any]]:
+        fpath, entry = self.get_file(rel_path)
+        return fpath.read_bytes(), entry
+
+    def save_bytes(self, filename: str, content: bytes) -> dict[str, Any]:
+        return self.save_uploaded_scan(filename, content)
+
     def resolve_safe_path(self, rel_path: str) -> Path:
         """Resolve a user-supplied relative path safely inside scans_dir."""
         cleaned = rel_path.strip().lstrip("/\\")
@@ -71,7 +90,13 @@ class ScansManager:
             "has_thumbnail": is_image or (is_pdf and shutil.which("pdftoppm") is not None),
         }
 
-    def list_scans(self, *, search: str | None = None, sort: str = "newest") -> list[dict[str, Any]]:
+    def list_scans(
+        self,
+        *,
+        search: str | None = None,
+        sort: str = "newest",
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
         self.ensure_dirs()
         root = self.scans_dir.resolve()
         items: list[dict[str, Any]] = []

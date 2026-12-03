@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import re
@@ -285,6 +286,56 @@ class EsclScannerClient:
             "pages": len(raw_pages),
             "source": norm_src,
             "dpi": dpi,
+        }
+
+    async def scan_to_storage(
+        self,
+        storage: Any,
+        *,
+        source: str = "Platen",
+        dpi: int = 300,
+        color_mode: str = "RGB24",
+        document_format: str = "application/pdf",
+        paper_size: str = "a4",
+        prefix: str = "scan",
+    ) -> dict[str, Any]:
+        """Trigger an eSCL scan and save directly into any scans backend (local folder or remote FTP)."""
+        if hasattr(storage, "scans_dir") and storage.storage_info().get("mode") == "local":
+            return await self.scan_to_directory(
+                storage.scans_dir,
+                source=source,
+                dpi=dpi,
+                color_mode=color_mode,
+                document_format=document_format,
+                paper_size=paper_size,
+                prefix=prefix,
+            )
+
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="ppm_escl_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            local_res = await self.scan_to_directory(
+                tmp_path,
+                source=source,
+                dpi=dpi,
+                color_mode=color_mode,
+                document_format=document_format,
+                paper_size=paper_size,
+                prefix=prefix,
+            )
+            uploaded_paths: list[str] = []
+            for rel in local_res["files"]:
+                fpath = tmp_path / rel
+                entry = await asyncio.to_thread(storage.save_bytes, fpath.name, fpath.read_bytes())
+                uploaded_paths.append(entry["rel_path"])
+
+        return {
+            "files": uploaded_paths,
+            "primary_file": uploaded_paths[0],
+            "pages": local_res["pages"],
+            "source": local_res["source"],
+            "dpi": local_res["dpi"],
         }
 
     @staticmethod

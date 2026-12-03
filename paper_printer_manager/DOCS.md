@@ -27,8 +27,14 @@ Central Print & Scan Manager for the **Brother DCP-L2550DN** series.
 | `web_port` | `8099` | Direct HTTP port for fast Tailscale/LAN Web UI & API (`0` to disable) |
 | `cups_port` | `631` | CUPS/IPP port for Android, iOS, Windows, macOS, and Tailscale native printing |
 | `enable_mdns` | `true` | Advertise Mopria/AirPrint mDNS service on LAN |
-| `scans_dir` | `/share/scans` | Directory exposed in the Scans browser (use `/share/scans` or `/media/scans`) |
-| `ftp_enabled` | `true` | Run embedded FTP receiver for Brother's physical Scan-to-FTP button |
+| `scans_storage_mode` | `local` | `local` (uses `scans_dir` + optional embedded FTP receiver) or `remote_ftp` (connects to an external FTP/FTPS server where your scans are stored) |
+| `scans_dir` | `/share/scans` | Local directory exposed in `local` mode |
+| `remote_ftp_host` | `""` | External FTP server IP/hostname when `scans_storage_mode: remote_ftp` (e.g. `192.168.1.100`) |
+| `remote_ftp_port` | `21` | External FTP server port |
+| `remote_ftp_username` / `remote_ftp_password` | `""` | Credentials for the external FTP server (leave empty for anonymous) |
+| `remote_ftp_dir` | `/` | Remote directory on the external FTP server where scans live (e.g. `/scans`) |
+| `remote_ftp_tls` / `remote_ftp_passive` | `false` / `true` | Enable Explicit FTPS (`TLS`) or passive (`PASV`) mode for external FTP |
+| `ftp_enabled` | `true` | Run embedded FTP receiver in `local` mode for Brother's physical Scan-to-FTP button |
 | `archive_enabled` | `true` | Save a copy of printed documents for preview and 1-click reprint |
 | `hold_new_jobs_by_default` | `false` | Hold incoming jobs until manually approved & released |
 | `api_token` | `""` | Optional Bearer token for external API calls (HA Ingress is always allowed) |

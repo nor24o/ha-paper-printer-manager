@@ -181,8 +181,21 @@
       adfBadge.className = "status-pill status-offline";
     }
 
-    // Scans dir label
+    // Scans dir label & storage badge
     $("scansDirPath").textContent = scansSum.scans_dir || "/share/scans";
+    const storage = scansSum.storage || { mode: "local", connected: true };
+    const storageBadge = $("scansStorageBadge");
+    if (storage.mode === "remote_ftp") {
+      storageBadge.textContent = storage.connected
+        ? "Remote FTP: Connected"
+        : `Remote FTP: ${storage.error ? "Error" : "Offline"}`;
+      storageBadge.className = `status-pill ${storage.connected ? "status-idle" : "status-offline"}`;
+      storageBadge.title = storage.error || storage.location || "";
+    } else {
+      storageBadge.textContent = "Local Folder";
+      storageBadge.className = "status-pill status-idle";
+      storageBadge.title = scansSum.scans_dir || "";
+    }
 
     // Connect panel
     $("connMdnsStatus").textContent = conn.mdns_enabled ? `Active (${conn.mdns_backend})` : "Disabled";
@@ -207,9 +220,19 @@
     }
 
     const ftp = conn.ftp || {};
-    $("connFtpStatus").textContent = ftp.running ? "Listening" : (ftp.enabled ? `Error: ${ftp.error || "stopped"}` : "Disabled");
-    $("connFtpHost").textContent = ftp.host || conn.lan_ip || "—";
-    $("connFtpPortUser").textContent = `Port ${ftp.port || 2121} • User: ${ftp.username || "scanner"}`;
+    if (ftp.mode === "remote_ftp") {
+      $("connFtpStatus").textContent = ftp.running
+        ? "External FTP Server (Connected)"
+        : `External FTP Server (${ftp.error || "Not Connected"})`;
+      $("connFtpHost").textContent = ftp.host || "<set remote_ftp_host in add-on config>";
+      $("connFtpPortUser").textContent = `Port ${ftp.port || 21} • User: ${ftp.username || "anonymous"}${ftp.tls ? " • FTPS" : ""}`;
+      $("connFtpDir").textContent = ftp.scans_dir || "/";
+    } else {
+      $("connFtpStatus").textContent = ftp.running ? "Embedded Receiver Listening" : (ftp.enabled ? `Error: ${ftp.error || "stopped"}` : "Disabled");
+      $("connFtpHost").textContent = ftp.host || conn.lan_ip || "—";
+      $("connFtpPortUser").textContent = `Port ${ftp.port || 2121} • User: ${ftp.username || "scanner"}`;
+      $("connFtpDir").textContent = "/";
+    }
     $("connTargetUri").textContent = conn.printer_uri || "—";
     $("connCupsMode").textContent = p.cups_available ? `Running (${p.cups_driver_mode})` : "Direct IPP Fallback";
   }
@@ -311,15 +334,25 @@
   // ------------------------------------------------------------------
   // Scans Browser & Remote Scan
   // ------------------------------------------------------------------
-  async function loadScans() {
+  async function loadScans(forceRefresh = false) {
     const search = $("scansSearch").value.trim();
     const sort = $("scansSort").value;
     const params = new URLSearchParams({ sort });
     if (search) params.set("search", search);
+    if (forceRefresh) params.set("refresh", "true");
     try {
       const data = await apiFetch(`api/scans?${params.toString()}`);
       state.scans = data.scans || [];
-      renderScans(state.scans);
+      if (data.storage) {
+        $("scansDirPath").textContent = data.scans_dir || "/share/scans";
+        const badge = $("scansStorageBadge");
+        if (data.storage.mode === "remote_ftp") {
+          badge.textContent = data.storage.connected ? "Remote FTP: Connected" : "Remote FTP: Error";
+          badge.className = `status-pill ${data.storage.connected ? "status-idle" : "status-offline"}`;
+          badge.title = data.storage.error || "";
+        }
+      }
+      renderScans(state.scans, data.storage);
     } catch (err) {
       console.error("loadScans failed:", err);
     }
@@ -329,10 +362,13 @@
     return relPath.split("/").map(encodeURIComponent).join("/");
   }
 
-  function renderScans(scans) {
+  function renderScans(scans, storage = null) {
     const grid = $("scansGrid");
     if (!scans.length) {
-      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No scans found in the configured scans folder yet. Trigger a scan above or press Scan → FTP on your Brother DCP-L2550DN.</div>`;
+      const errBanner = storage?.mode === "remote_ftp" && storage?.error
+        ? `<div style="margin-top:8px;color:#fca5a5;">FTP Error: ${escapeHtml(storage.error)}</div>`
+        : "";
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No scans found in the configured scans folder yet. Trigger a scan above or press Scan → FTP on your Brother DCP-L2550DN.${errBanner}</div>`;
       updateZipButton();
       return;
     }
@@ -730,8 +766,13 @@
     });
 
     // Scans filters & multi-select
-    $("scansSearch").addEventListener("input", loadScans);
-    $("scansSort").addEventListener("change", loadScans);
+    $("scansSearch").addEventListener("input", () => loadScans(false));
+    $("scansSort").addEventListener("change", () => loadScans(false));
+    $("btnRefreshScans").addEventListener("click", async () => {
+      await loadScans(true);
+      await loadStatus();
+      showToast("Scans list refreshed");
+    });
 
     $("scansGrid").addEventListener("change", (e) => {
       const cb = e.target.closest("[data-scan-select]");
