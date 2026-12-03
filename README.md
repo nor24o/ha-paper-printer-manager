@@ -71,13 +71,17 @@ This repository includes a full HACS-compatible Home Assistant integration under
 5. Click **Save**, go to **Info**, enable **Start on boot**, **Watchdog**, and **Show in sidebar**, then click **Start**.
 6. To add **more printers**, open **Print Manager** in your sidebar and click **`+ Add Printer`** (or use **🔎 Scan Network for Printers** in the **Printers & Tailscale** tab).
 
-### 2. Install the Companion Integration (via HACS)
+### 2. Install the Companion Integration (HACS or Manual)
 
+**Option A — Via HACS (recommended):**
 1. Open **HACS → ⋮ → Custom repositories**.
 2. Add `https://github.com/nor24o/ha-paper-printer-manager` with category **Integration**.
 3. Download **Paper Printer Manager** and restart Home Assistant.
 4. Go to **Settings → Devices & Services → Add Integration → Paper Printer Manager**.
-5. Enter `http://localhost:8099` (or your host/Tailscale IP on port `8099`). If multiple printers exist, pick which printer to bind to that entry (repeat to add additional printers as separate devices).
+5. Enter `http://localhost:8099` (or your host/Tailscale IP on port `8099`). If multiple printers exist, pick which printer to bind to that entry (repeat to add every managed printer as its own Home Assistant device).
+
+**Option B — Manual install:**
+Copy `custom_components/paper_printer_manager/` into your Home Assistant `config/custom_components/paper_printer_manager/` directory, restart Home Assistant, and add **Paper Printer Manager** from **Settings → Devices & Services**.
 
 ### 3. Standalone Docker Compose (HA Container / Linux Server)
 
@@ -153,10 +157,10 @@ python -m venv .venv
 
 ## 🇷🇴 Prezentare pe scurt (Română)
 
-**Paper Printer Manager** este un **Add-on și o Integrare pentru Home Assistant** care centralizează toate imprimantele tale de rețea (Brother, HP, Canon, Epson, Xerox, Kyocera, Ricoh, Samsung etc.) într-o singură interfață modernă tip *glassmorphism*:
+**Paper Printer Manager** este format din **două componente în același repository**: un **Add-on Home Assistant** (centralizator CUPS + mDNS + FTP + UI *glassmorphism*) și o **Integrare Custom Home Assistant (compatibilă HACS)** care aduce fiecare imprimantă nativ în dashboard și automatizări.
 
-- **Multi-imprimantă & detecție automată:** Scanează rețeaua locală, detectează automat modelul, suportul color/duplex și consumabilele prin **IPP Everywhere** și **SNMP**, și îți permite să adaugi/gestionezi mai multe imprimante fără restart.
+- **Multi-imprimantă & detecție automată:** Scanează rețeaua locală, detectează automat modelul, suportul color/duplex și consumabilele prin **IPP Everywhere** și **SNMP Printer-MIB**, și îți permite să adaugi/gestionezi mai multe imprimante fără restart.
 - **Detectare nativă pe Android (Wi-Fi) și printare de la distanță prin Tailscale:** Fiecare imprimantă gestionată apare automat în *Default Print Service* (Android) / *AirPrint* (iOS) pe Wi-Fi, și poate fi adăugată prin IP Tailscale pentru printare nativă de oriunde.
 - **Control complet, istoric & arhivă:** Pauză/reluare coadă, aprobare înainte de printare, istoric SQLite, previzualizare PDF/imagini și retipărire cu 1 click (inclusiv pe o altă imprimantă).
 - **Hub pentru scanări (Local sau server FTP/FTPS extern):** Expune scanările dintr-un folder local (`/share/scans`) sau direct de pe un **server FTP/FTPS extern** (cu miniaturi, previzualizare, ZIP, redenumire, printare directă și scanare de la distanță prin **AirScan / eSCL**).
-- **Integrare nativă Home Assistant (HACS):** Senzori pentru toner/cilindru/pagini/ultimul document/ultima scanare, switch-uri pentru pauză și aprobare, butoane de scanare și servicii pentru automatizări.
+- **Integrare Custom Home Assistant (HACS sau manual):** Poți adăuga **fiecare imprimantă ca dispozitiv separat în HA**, obținând **10 senzori** (status, toner/cerneală, cilindru, pagini totale/azi, coadă activă, ultimul document, număr scanări, ultima scanare cu link direct), **3 senzori binari** (online, problemă/blocaj, hârtie în ADF), **2 switch-uri** (pauză coadă, aprobare printări), **3 butoane** (Scan Flatbed, Scan ADF, Refresh) și **6 servicii** (`print_file`, `print_text`, `reprint_job`, `trigger_scan`, `cancel_job`, `release_job`).
