@@ -1,5 +1,5 @@
 {
-  "name": "Paper Printer Manager (Brother DCP-L2550DN)",
+  "name": "Paper Printer Manager",
   "render_readme": true,
   "homeassistant": "2024.1.0"
 }

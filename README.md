@@ -1,26 +1,28 @@
-# Paper Printer Manager — Brother DCP-L2550DN Central Print & Scan Manager
+# Paper Printer Manager — Universal Central Print & Scan Manager for Home Assistant
 
-A complete **Home Assistant Add-on** + **Companion Home Assistant Integration** (plus standalone Docker Compose support) that acts as a central manager and print spooler in front of your **Brother DCP-L2550DN** series printer.
+A complete **Home Assistant Add-on** + **Companion Home Assistant Integration** (plus standalone Docker Compose support) that acts as a central manager, spooler, and scan hub in front of **any network printer** (Brother, HP, Canon, Epson, Xerox, Kyocera, Ricoh, Samsung — IPP Everywhere, AirPrint, Mopria, JetDirect `socket://9100`, SNMP Printer-MIB, and AirScan/eSCL).
 
 ## What It Does
 
-1. **Native Android, iOS, Windows, macOS & Linux Printing (Local Wi-Fi + Tailscale):**
+1. **Universal Multi-Brand Compatibility + LAN Printer Discovery:**
+   - Uses **IPP Everywhere** driverless printing (auto-probing `/ipp/print`, `/ipp/printer`, `/ipp`, `/`) with multi-vendor fallback drivers (`brlaser`, `escpr`, `splix`, Generic PDF/PCL).
+   - Auto-detects **Color vs Monochrome**, **Duplex**, printer model, and **all ink/toner/drum/belt/fuser supplies** via IPP + RFC 3805 SNMP Printer-MIB (plus enhanced Brother TLV decoding).
+   - Built-in **Scan Network for Printers** tool in the **Devices & Tailscale** tab discovers IPP/AirPrint/Mopria printers on your LAN.
+2. **Native Android, iOS, Windows, macOS & Linux Printing (Local Wi-Fi + Tailscale):**
    - Runs a centralized **CUPS** IPP spooler with **Avahi mDNS** broadcasting `_ipp._tcp` and the Mopria/AirPrint subtype `_universal._sub._ipp._tcp` on your host network.
-   - **Android's built-in Default Print Service** automatically discovers **`Brother DCP-L2550DN (Manager)`** on Wi-Fi — no third-party printer app required.
-   - **Remote Native Printing over Tailscale:** Add `<tailscale-ip>/printers/brother_dcp_l2550dn` once in Android's **Default Print Service → Add printer by IP address** (or on Windows/macOS/Linux) and print natively from anywhere in the world over Tailscale.
-2. **Fast Web UI Everywhere (HA Ingress + Direct Tailscale PWA):**
+   - **Android's built-in Default Print Service** automatically discovers your managed printer on Wi-Fi — no third-party printer app required.
+   - **Remote Native Printing over Tailscale:** Add `<tailscale-ip>/printers/<queue_name>` once in Android's **Default Print Service → Add printer by IP address** (or on Windows/macOS/Linux) and print natively from anywhere over Tailscale.
+3. **Frosted Glass Web UI Everywhere (HA Ingress + Direct Tailscale PWA):**
    - Embedded directly in your **Home Assistant sidebar** via Ingress (works via HA Companion App, Nabu Casa, reverse proxy, or Tailscale).
    - Also serves a direct lightweight **PWA** on port `8099` (`http://<tailscale-ip>:8099/`) for instant uploads, queue checks, and scan browsing over Tailscale.
-3. **Central Queue Control, History & File Archive:**
+4. **Central Queue Control, History & File Archive:**
    - Every print job (from Android, Tailscale, Windows, macOS, Web UI, or Home Assistant automations) is captured and logged in **SQLite** with title, source device/IP, pages, copies, duplex mode, status, and timestamps.
    - **Pause / Resume Queue** and optional **Hold New Jobs for Approval** mode (incoming jobs pause cleanly until you tap **Approve & Print**).
-   - Archives printed documents (with configurable max job count & MB retention limits) for **inline preview**, download, and **1-click Reprint**.
-4. **Live Brother DCP-L2550DN Telemetry:**
-   - Combines **IPP** (`Get-Printer-Attributes`) and **SNMP v2c** (Printer-MIB + Brother `brInfoMaintenance` TLV) for live printer state, LCD display readout, exact Black Toner %, Drum Unit life %, and lifetime page counter.
-5. **Exposed Scans Folder + Remote AirScan (eSCL) + Physical Scan Button (FTP):**
-   - Exposes your configured scans folder (default `/share/scans` in HA OS) with thumbnails, inline PDF/image viewer, search, sort, rename, delete, multi-file ZIP download, and 1-click **Print Scan**.
-   - Trigger **Flatbed** or **Multi-Page ADF** scans remotely from the Web UI or Home Assistant via **AirScan / eSCL**.
-   - Includes a lightweight **FTP Receiver** (default port `2121`) so pressing the physical **Scan → to FTP** button on the Brother DCP-L2550DN delivers scans directly into your exposed folder and fires a Home Assistant event.
+   - Archives printed documents (with configurable max job count & MB retention limits) for **inline preview**, download, and **1-click Reprint** (with Color/Mono & Duplex controls).
+5. **Exposed Scans Storage (Local Folder OR External FTP/FTPS Server) + AirScan (eSCL):**
+   - Point Scans either at a local HA folder (`/share/scans`, `/media/scans`) with an optional embedded FTP receiver, **or** directly at an **external FTP/FTPS server IP** where your scans are stored.
+   - Browse with cached thumbnails, inline PDF/image viewer, search, sort, rename, delete, multi-file ZIP download, and 1-click **Print Scan**.
+   - Trigger **Flatbed** or **Multi-Page ADF** scans remotely via **AirScan / eSCL** (automatically saved to local storage or uploaded straight to your external FTP server).
 
 ---
 

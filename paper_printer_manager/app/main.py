@@ -22,7 +22,7 @@ from .database import Database
 from .escl_scanner import EsclScannerClient
 from .ftp_receiver import FtpScanReceiver
 from .ha_notifier import HomeAssistantNotifier
-from .mdns_manager import ZeroconfFallbackBroadcaster
+from .mdns_manager import ZeroconfFallbackBroadcaster, discover_network_printers
 from .remote_ftp_scans import RemoteFtpScansManager
 from .scans_manager import ScansManager
 
@@ -44,6 +44,7 @@ class TextPrintRequest(BaseModel):
     copies: int = Field(default=1, ge=1, le=99)
     sides: str = "one-sided"
     media: str = "iso_a4_210x297mm"
+    color_mode: str = "auto"
     hold: bool | None = None
     source: str = "web_ui"
 
@@ -54,6 +55,7 @@ class UrlPrintRequest(BaseModel):
     copies: int = Field(default=1, ge=1, le=99)
     sides: str = "one-sided"
     media: str = "iso_a4_210x297mm"
+    color_mode: str = "auto"
     hold: bool | None = None
     source: str = "web_ui"
 
@@ -62,6 +64,7 @@ class ReprintRequest(BaseModel):
     copies: int | None = Field(default=None, ge=1, le=99)
     sides: str | None = None
     media: str | None = None
+    color_mode: str = "auto"
 
 
 class TriggerScanRequest(BaseModel):
@@ -87,6 +90,7 @@ class PrintScanRequest(BaseModel):
     copies: int = Field(default=1, ge=1, le=99)
     sides: str = "one-sided"
     media: str = "iso_a4_210x297mm"
+    color_mode: str = "auto"
     hold: bool | None = None
 
 
@@ -229,7 +233,7 @@ class ManagerContext:
             "lan_ip": lan_ip,
             "tailscale_ip": ts_ip,
             "printer_host": self.cfg.printer_host,
-            "printer_uri": self.cfg.effective_printer_uri,
+            "printer_uri": self.cups.active_cups_uri,
             "printer_name": self.cfg.printer_name,
             "queue_name": q,
             "web_port": wport,
@@ -402,10 +406,13 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             "state_reasons": hw.get("state_reasons", []),
             "state_message": hw.get("state_message", ""),
             "lcd_display": hw.get("lcd_display", ""),
-            "make_and_model": hw.get("make_and_model", "Brother DCP-L2550DN"),
+            "make_and_model": hw.get("make_and_model", "Network Printer"),
             "toner_level": hw.get("toner_level"),
             "drum_level": hw.get("drum_level"),
             "drum_remaining_pages": hw.get("drum_remaining_pages"),
+            "supplies": hw.get("supplies", []),
+            "supports_color": bool(hw.get("supports_color")),
+            "supports_duplex": bool(hw.get("supports_duplex", True)),
             "lifetime_pages": hw.get("lifetime_pages"),
             "queue_paused": ctx.cups.queue_paused,
             "hold_new_jobs": ctx.cups.hold_new_jobs,
@@ -436,6 +443,12 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         res = await ctx.cups.ensure_cups_queue(force_reconfigure=True)
         await ctx.db.log_activity("system", f"CUPS queue resync: {res.get('message')}")
         return res
+
+    @app.get("/api/discover", dependencies=[Depends(verify_access)])
+    async def discover_printers(timeout: float = Query(default=3.0, ge=1.0, le=8.0)) -> dict[str, Any]:
+        """Discover IPP/AirPrint/Mopria printers on the local network via mDNS."""
+        printers = await discover_network_printers(timeout=timeout, exclude_uuid=ctx.cfg.printer_uuid)
+        return {"printers": printers, "count": len(printers)}
 
     # ------------------------------------------------------------------
     # Queue Controls
@@ -492,6 +505,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         copies: int = Form(default=1),
         sides: str = Form(default="one-sided"),
         media: str = Form(default="iso_a4_210x297mm"),
+        color_mode: str = Form(default="auto"),
         page_ranges: str = Form(default=""),
         orientation: str = Form(default="auto"),
         fit_to_page: bool = Form(default=True),
@@ -517,6 +531,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
                 copies=copies,
                 sides=sides,
                 media=media,
+                color_mode=color_mode,
                 page_ranges=page_ranges or None,
                 orientation=orientation,
                 fit_to_page=fit_to_page,
@@ -541,6 +556,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
                 copies=body.copies,
                 sides=body.sides,
                 media=body.media,
+                color_mode=body.color_mode,
                 hold=body.hold,
             )
             job["has_archive"] = bool(job.get("archive_path"))
@@ -575,6 +591,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
                 copies=body.copies,
                 sides=body.sides,
                 media=body.media,
+                color_mode=body.color_mode,
                 hold=body.hold,
             )
             return {"ok": True, "job": job}
@@ -613,6 +630,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
                 copies=opts.copies,
                 sides=opts.sides,
                 media=opts.media,
+                color_mode=opts.color_mode,
                 origin_host=client_origin_host(request),
             )
             return {"ok": True, "job": new_job}
@@ -805,6 +823,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
                 copies=body.copies,
                 sides=body.sides,
                 media=body.media,
+                color_mode=body.color_mode,
                 hold=body.hold,
             )
             return {"ok": True, "job": job}

@@ -10,11 +10,13 @@ services:
     network_mode: host
     environment:
       PRINTER_HOST: "192.168.1.50"
-      # Optional override: ipp://192.168.1.50:631/ipp/print or socket://192.168.1.50:9100
+      # Optional override: ipp://<ip>:631/ipp/print, ipps://<ip>:631/ipp/print, or socket://<ip>:9100
       PRINTER_URI: ""
-      PRINTER_NAME: "Brother DCP-L2550DN (Manager)"
-      QUEUE_NAME: "brother_dcp_l2550dn"
+      PRINTER_NAME: "Network Printer (Manager)"
+      QUEUE_NAME: "paper_printer"
       PRINTER_LOCATION: "Home Office"
+      PRINTER_COLOR_MODE: "auto"
+      PRINTER_DUPLEX_MODE: "auto"
       WEB_PORT: "8099"
       CUPS_PORT: "631"
       ENABLE_MDNS: "true"

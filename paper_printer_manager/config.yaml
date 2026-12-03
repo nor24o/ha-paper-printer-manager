@@ -1,7 +1,7 @@
 name: "Paper Printer Manager"
-version: "1.1.0"
+version: "1.2.0"
 slug: "paper_printer_manager"
-description: "Central Print & Scan Manager for Brother DCP-L2550DN with native Android/Mopria/AirPrint discovery, Tailscale remote printing, job history/archival, and exposed scans browser."
+description: "Universal Central Print & Scan Manager for any network printer (HP, Canon, Epson, Brother, Xerox, Kyocera, Ricoh, Samsung) with native Android/Mopria/AirPrint discovery, Tailscale remote printing, job history/archival, and local or remote FTP scans."
 url: "https://github.com/nor24o/ha-paper-printer-manager"
 arch:
   - aarch64
@@ -22,9 +22,11 @@ map:
 options:
   printer_host: "192.168.1.50"
   printer_uri: ""
-  printer_name: "Brother DCP-L2550DN (Manager)"
-  queue_name: "brother_dcp_l2550dn"
+  printer_name: "Network Printer (Manager)"
+  queue_name: "paper_printer"
   printer_location: "Home Office"
+  printer_color_mode: "auto"
+  printer_duplex_mode: "auto"
   web_port: 8099
   cups_port: 631
   enable_mdns: true
@@ -60,6 +62,8 @@ schema:
   printer_name: str
   queue_name: "match(^[a-zA-Z0-9_-]+$)"
   printer_location: str
+  printer_color_mode: "list(auto|mono|color)"
+  printer_duplex_mode: "list(auto|duplex|simplex)"
   web_port: "int(0,65535)"
   cups_port: "int(1,65535)"
   enable_mdns: bool

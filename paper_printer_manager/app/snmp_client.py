@@ -1,4 +1,4 @@
-"""Zero-dependency pure-Python SNMP v2c GET client tailored for Brother DCP-L2550DN."""
+"""Zero-dependency pure-Python SNMP v2c GET client for universal Printer-MIB + Brother TLV telemetry."""
 
 from __future__ import annotations
 
@@ -7,20 +7,30 @@ import logging
 import random
 from typing import Any
 
+from .ipp_client import infer_supply_color, infer_supply_role
+
 logger = logging.getLogger(__name__)
 
-# Standard Printer-MIB & Brother Enterprise OIDs
+# Standard Printer-MIB (RFC 3805) & Host-Resources-MIB OIDs (HP, Canon, Epson, Brother, Xerox, Kyocera, Ricoh, Samsung)
 OID_SYS_DESCR = "1.3.6.1.2.1.1.1.0"
 OID_SYS_UPTIME = "1.3.6.1.2.1.1.3.0"
+OID_HR_DEVICE_DESCR = "1.3.6.1.2.1.25.3.2.1.3.1"
 OID_LIFETIME_PAGES = "1.3.6.1.2.1.43.10.2.1.4.1.1"
 OID_LCD_DISPLAY = "1.3.6.1.2.1.43.16.5.1.2.1.1"
-OID_SUPPLY_1_DESC = "1.3.6.1.2.1.43.11.1.1.6.1.1"
-OID_SUPPLY_1_MAX = "1.3.6.1.2.1.43.11.1.1.8.1.1"
-OID_SUPPLY_1_LEVEL = "1.3.6.1.2.1.43.11.1.1.9.1.1"
-OID_SUPPLY_2_DESC = "1.3.6.1.2.1.43.11.1.1.6.1.2"
-OID_SUPPLY_2_MAX = "1.3.6.1.2.1.43.11.1.1.8.1.2"
-OID_SUPPLY_2_LEVEL = "1.3.6.1.2.1.43.11.1.1.9.1.2"
 OID_BROTHER_MAINTENANCE = "1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.8.0"
+
+SUPPLY_INDEXES = (1, 2, 3, 4, 5, 6)
+OID_SUPPLY_DESC_BASE = "1.3.6.1.2.1.43.11.1.1.6.1"
+OID_SUPPLY_MAX_BASE = "1.3.6.1.2.1.43.11.1.1.8.1"
+OID_SUPPLY_LVL_BASE = "1.3.6.1.2.1.43.11.1.1.9.1"
+
+# Backwards-compatible aliases
+OID_SUPPLY_1_DESC = f"{OID_SUPPLY_DESC_BASE}.1"
+OID_SUPPLY_1_MAX = f"{OID_SUPPLY_MAX_BASE}.1"
+OID_SUPPLY_1_LEVEL = f"{OID_SUPPLY_LVL_BASE}.1"
+OID_SUPPLY_2_DESC = f"{OID_SUPPLY_DESC_BASE}.2"
+OID_SUPPLY_2_MAX = f"{OID_SUPPLY_MAX_BASE}.2"
+OID_SUPPLY_2_LEVEL = f"{OID_SUPPLY_LVL_BASE}.2"
 
 
 # ----------------------------------------------------------------------
@@ -172,18 +182,40 @@ def parse_snmp_response(packet: bytes) -> dict[str, Any]:
 def parse_brother_maintenance_tlv(raw: bytes) -> dict[str, Any]:
     """Decode Brother proprietary brInfoMaintenance (1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.8.0) TLV payload."""
     parsed: dict[str, Any] = {}
+    supplies: list[dict[str, Any]] = []
+    seen_roles: set[str] = set()
+
+    color_map = {
+        0x6F: ("Black Toner", "black", "#60a5fa"),
+        0x81: ("Black Toner", "black", "#60a5fa"),
+        0x70: ("Cyan Toner", "cyan", "#06b6d4"),
+        0x82: ("Cyan Toner", "cyan", "#06b6d4"),
+        0x71: ("Magenta Toner", "magenta", "#ec4899"),
+        0x83: ("Magenta Toner", "magenta", "#ec4899"),
+        0x72: ("Yellow Toner", "yellow", "#eab308"),
+        0x84: ("Yellow Toner", "yellow", "#eab308"),
+        0x41: ("Drum Unit", "drum", "#10b981"),
+        0x31: ("Drum Unit", "drum", "#10b981"),
+        0x69: ("Belt Unit", "belt", "#a855f7"),
+        0x6A: ("Fuser Unit", "fuser", "#f97316"),
+    }
+
     i = 0
     n = len(raw)
     while i <= n - 7:
         ident = raw[i]
         if raw[i + 1 : i + 3] == b"\x01\x04":
             val = int.from_bytes(raw[i + 3 : i + 7], "big")
-            if ident in (0x6F, 0x81) and "toner_level" not in parsed:
-                if 0 <= val <= 10000:
-                    parsed["toner_level"] = round(val / 100.0, 1)
-            elif ident in (0x41, 0x31) and "drum_level" not in parsed:
-                if 0 <= val <= 10000:
-                    parsed["drum_level"] = round(val / 100.0, 1)
+            if ident in color_map and 0 <= val <= 10000:
+                name, role, color_hex = color_map[ident]
+                pct = round(val / 100.0, 1)
+                if role not in seen_roles:
+                    seen_roles.add(role)
+                    supplies.append({"name": name, "role": role, "color": color_hex, "level": pct})
+                if role == "black" and "toner_level" not in parsed:
+                    parsed["toner_level"] = pct
+                elif role == "drum" and "drum_level" not in parsed:
+                    parsed["drum_level"] = pct
             elif ident == 0x63:
                 parsed["drum_remaining_pages"] = val
             elif ident == 0x64:
@@ -191,6 +223,9 @@ def parse_brother_maintenance_tlv(raw: bytes) -> dict[str, Any]:
             i += 7
         else:
             i += 1
+
+    if supplies:
+        parsed["supplies"] = supplies
     return parsed
 
 
@@ -231,26 +266,40 @@ def _safe_text(val: Any) -> str:
     return str(val).strip()
 
 
-async def poll_brother_snmp(host: str, community: str = "public", timeout: float = 3.0) -> dict[str, Any]:
-    """Query Brother DCP-L2550DN telemetry via SNMP v2c (Printer-MIB + Brother maintenance TLV)."""
-    oids = [
+async def poll_printer_snmp(host: str, community: str = "public", timeout: float = 3.0) -> dict[str, Any]:
+    """Query universal Printer-MIB (RFC 3805) + optional Brother maintenance TLV telemetry via SNMP v2c."""
+    base_oids = [
         OID_SYS_DESCR,
         OID_SYS_UPTIME,
+        OID_HR_DEVICE_DESCR,
         OID_LIFETIME_PAGES,
         OID_LCD_DISPLAY,
-        OID_SUPPLY_1_DESC,
-        OID_SUPPLY_1_MAX,
-        OID_SUPPLY_1_LEVEL,
-        OID_SUPPLY_2_DESC,
-        OID_SUPPLY_2_MAX,
-        OID_SUPPLY_2_LEVEL,
         OID_BROTHER_MAINTENANCE,
     ]
-    data = await snmp_get(host, oids, community=community, timeout=timeout)
+    supply_oids: list[str] = []
+    for idx in SUPPLY_INDEXES:
+        supply_oids.extend(
+            [
+                f"{OID_SUPPLY_DESC_BASE}.{idx}",
+                f"{OID_SUPPLY_MAX_BASE}.{idx}",
+                f"{OID_SUPPLY_LVL_BASE}.{idx}",
+            ]
+        )
+
+    data = await snmp_get(host, base_oids, community=community, timeout=timeout)
+    try:
+        supply_data = await snmp_get(host, supply_oids, community=community, timeout=timeout)
+        data.update(supply_data)
+    except Exception as exc:
+        logger.debug("SNMP supplies table query skipped/failed (%s): %s", host, exc)
+
+    sys_descr = _safe_text(data.get(OID_SYS_DESCR))
+    hr_descr = _safe_text(data.get(OID_HR_DEVICE_DESCR))
 
     result: dict[str, Any] = {
         "snmp_ok": True,
-        "sys_descr": _safe_text(data.get(OID_SYS_DESCR)),
+        "sys_descr": sys_descr,
+        "device_descr": hr_descr,
         "uptime_seconds": int(data[OID_SYS_UPTIME]) // 100 if isinstance(data.get(OID_SYS_UPTIME), int) else None,
         "lifetime_pages": int(data[OID_LIFETIME_PAGES]) if isinstance(data.get(OID_LIFETIME_PAGES), int) else None,
         "lcd_display": _safe_text(data.get(OID_LCD_DISPLAY)),
@@ -258,29 +307,54 @@ async def poll_brother_snmp(host: str, community: str = "public", timeout: float
         "drum_level": None,
         "drum_remaining_pages": None,
         "drum_counter": None,
+        "supplies": [],
     }
 
-    # Prefer Brother proprietary TLV percentages (much more accurate on DCP-L2550DN)
+    # Parse Brother proprietary TLV when present (gives exact % on Brother laser printers)
+    tlv_supplies: list[dict[str, Any]] = []
     maint = data.get(OID_BROTHER_MAINTENANCE)
     if isinstance(maint, bytes) and len(maint) >= 7:
         tlv = parse_brother_maintenance_tlv(maint)
+        tlv_supplies = list(tlv.pop("supplies", []))
         for k, v in tlv.items():
             if v is not None:
                 result[k] = v
 
-    # Fallback to standard Printer-MIB supplies if TLV lacked either metric
-    for desc_oid, max_oid, lvl_oid in (
-        (OID_SUPPLY_1_DESC, OID_SUPPLY_1_MAX, OID_SUPPLY_1_LEVEL),
-        (OID_SUPPLY_2_DESC, OID_SUPPLY_2_MAX, OID_SUPPLY_2_LEVEL),
-    ):
-        desc = _safe_text(data.get(desc_oid)).lower()
-        max_cap = data.get(max_oid)
-        lvl = data.get(lvl_oid)
+    # Parse standard RFC 3805 Printer-MIB supplies (works across HP, Canon, Epson, Xerox, Kyocera, Ricoh, Brother)
+    mib_supplies: list[dict[str, Any]] = []
+    for idx in SUPPLY_INDEXES:
+        desc = _safe_text(data.get(f"{OID_SUPPLY_DESC_BASE}.{idx}"))
+        max_cap = data.get(f"{OID_SUPPLY_MAX_BASE}.{idx}")
+        lvl = data.get(f"{OID_SUPPLY_LVL_BASE}.{idx}")
+        if not desc and not isinstance(lvl, int):
+            continue
+        pct: float | None = None
         if isinstance(max_cap, int) and isinstance(lvl, int) and max_cap > 0 and lvl >= 0:
             pct = round(min(100.0, (lvl / max_cap) * 100.0), 1)
-            if "toner" in desc and result["toner_level"] is None:
+        elif isinstance(lvl, int) and 0 <= lvl <= 100 and (not isinstance(max_cap, int) or max_cap <= 0):
+            pct = float(lvl)
+
+        label = desc or f"Supply {idx}"
+        role = infer_supply_role(label)
+        color_hex = infer_supply_color(label)
+        if pct is not None:
+            mib_supplies.append({"name": label, "role": role, "color": color_hex, "level": pct})
+            if role in ("black", "toner", "ink") and result["toner_level"] is None:
                 result["toner_level"] = pct
-            elif "drum" in desc and result["drum_level"] is None:
+            elif role == "drum" and result["drum_level"] is None:
                 result["drum_level"] = pct
 
+    # Prefer TLV supplies for Brother if populated, otherwise standard Printer-MIB supplies
+    result["supplies"] = tlv_supplies if tlv_supplies else mib_supplies
+    if result["toner_level"] is None:
+        for sup in result["supplies"]:
+            if sup.get("level") is not None and sup.get("role") not in ("drum", "waste", "fuser", "belt"):
+                result["toner_level"] = sup["level"]
+                break
+
     return result
+
+
+# Backwards-compatible alias
+async def poll_brother_snmp(host: str, community: str = "public", timeout: float = 3.0) -> dict[str, Any]:
+    return await poll_printer_snmp(host, community=community, timeout=timeout)

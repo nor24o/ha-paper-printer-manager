@@ -72,11 +72,16 @@ SENSORS: tuple[PaperPrinterSensorDescription, ...] = (
     ),
     PaperPrinterSensorDescription(
         key="toner_level",
-        name="Black Toner Level",
+        name="Primary Toner / Ink Level",
         icon="mdi:water",
         native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda d: d.get("toner_level"),
+        attrs_fn=lambda d, _: {
+            "supplies": d.get("supplies", []),
+            "supports_color": d.get("supports_color", False),
+            "supports_duplex": d.get("supports_duplex", True),
+        },
     ),
     PaperPrinterSensorDescription(
         key="drum_level",

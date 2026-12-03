@@ -276,6 +276,48 @@ def _as_list(val: Any) -> list[Any]:
     return [val]
 
 
+def infer_supply_role(name: str, supply_type: str = "") -> str:
+    lower = f"{name} {supply_type}".lower()
+    if any(k in lower for k in ("drum", "opc", "photoconductor", "imaging")):
+        return "drum"
+    if any(k in lower for k in ("waste", "maintenance")):
+        return "waste"
+    if "fuser" in lower:
+        return "fuser"
+    if "belt" in lower:
+        return "belt"
+    if "cyan" in lower:
+        return "cyan"
+    if "magenta" in lower:
+        return "magenta"
+    if "yellow" in lower:
+        return "yellow"
+    if "black" in lower or "bk" in lower:
+        return "black"
+    if "ink" in lower:
+        return "ink"
+    return "toner"
+
+
+def infer_supply_color(name: str, supply_type: str = "", raw_color: str = "") -> str:
+    if raw_color and raw_color.startswith("#") and len(raw_color) in (4, 7) and raw_color.lower() != "#000000":
+        return raw_color
+    role = infer_supply_role(name, supply_type)
+    palette = {
+        "cyan": "#06b6d4",
+        "magenta": "#ec4899",
+        "yellow": "#eab308",
+        "black": "#60a5fa",
+        "toner": "#60a5fa",
+        "ink": "#38bdf8",
+        "drum": "#10b981",
+        "belt": "#a855f7",
+        "fuser": "#f97316",
+        "waste": "#94a3b8",
+    }
+    return palette.get(role, "#60a5fa")
+
+
 class IppClient:
     """Async IPP client for communicating with CUPS and Brother DCP-L2550DN."""
 
@@ -316,8 +358,25 @@ class IppClient:
             raise RuntimeError(f"IPP Get-Printer-Attributes failed (status=0x{res.status_code:04x})")
         return res.printer_attributes
 
-    async def get_brother_status(self, http_url: str) -> dict[str, Any]:
-        """Fetch Brother DCP-L2550DN live state and supply levels via IPP."""
+    async def probe_printer_ipp_url(self, host: str, port: int = 631) -> str | None:
+        """Probe standard IPP paths across HP, Canon, Epson, Brother, Xerox, Kyocera, Ricoh, etc."""
+        candidates = (
+            f"http://{host}:{port}/ipp/print",
+            f"http://{host}:{port}/ipp/printer",
+            f"http://{host}:{port}/ipp",
+            f"http://{host}:{port}/",
+        )
+        for url in candidates:
+            try:
+                attrs = await self.get_printer_attributes(url, requested=["printer-state", "printer-make-and-model"])
+                if attrs:
+                    return url
+            except Exception:
+                continue
+        return None
+
+    async def get_printer_status(self, http_url: str) -> dict[str, Any]:
+        """Fetch universal live state, capabilities, and all ink/toner/drum supplies via IPP."""
         attrs = await self.get_printer_attributes(
             http_url,
             requested=[
@@ -331,12 +390,15 @@ class IppClient:
                 "printer-up-time",
                 "marker-names",
                 "marker-types",
+                "marker-colors",
                 "marker-levels",
                 "marker-low-levels",
                 "marker-high-levels",
                 "queued-job-count",
                 "document-format-supported",
                 "sides-supported",
+                "color-supported",
+                "print-color-mode-supported",
             ],
         )
 
@@ -346,6 +408,7 @@ class IppClient:
 
         names = _as_list(attrs.get("marker-names"))
         types = _as_list(attrs.get("marker-types"))
+        colors = _as_list(attrs.get("marker-colors"))
         levels = _as_list(attrs.get("marker-levels"))
 
         toner_level: int | None = None
@@ -354,32 +417,58 @@ class IppClient:
 
         for idx, m_name in enumerate(names):
             m_type = str(types[idx]) if idx < len(types) else ""
+            m_color = str(colors[idx]) if idx < len(colors) else ""
             m_lvl = levels[idx] if idx < len(levels) else None
             lvl_int = int(m_lvl) if isinstance(m_lvl, int) and 0 <= m_lvl <= 100 else None
-            markers.append({"name": str(m_name), "type": m_type, "level": lvl_int})
+            color_hex = infer_supply_color(str(m_name), m_type, m_color)
+            role = infer_supply_role(str(m_name), m_type)
+            markers.append(
+                {
+                    "name": str(m_name),
+                    "type": m_type,
+                    "role": role,
+                    "color": color_hex,
+                    "level": lvl_int,
+                }
+            )
 
-            lower = f"{m_name} {m_type}".lower()
-            if ("toner" in lower or "black" in lower) and "drum" not in lower and toner_level is None:
-                if lvl_int is not None:
-                    toner_level = lvl_int
-            elif ("drum" in lower or "opc" in lower or "photoconductor" in lower) and drum_level is None:
-                if lvl_int is not None:
-                    drum_level = lvl_int
+            if role in ("black", "toner", "ink") and toner_level is None and lvl_int is not None:
+                toner_level = lvl_int
+            elif role == "drum" and drum_level is None and lvl_int is not None:
+                drum_level = lvl_int
+
+        # Fallback primary supply level if only color/generic markers exist
+        if toner_level is None:
+            for mk in markers:
+                if mk["level"] is not None and mk["role"] not in ("drum", "waste", "fuser", "belt"):
+                    toner_level = mk["level"]
+                    break
+
+        color_modes = [str(c).lower() for c in _as_list(attrs.get("print-color-mode-supported"))]
+        supports_color = bool(attrs.get("color-supported")) or any("color" in c for c in color_modes) or any(
+            mk["role"] in ("cyan", "magenta", "yellow") for mk in markers
+        )
+        supports_duplex = any("two-sided" in str(s) for s in _as_list(attrs.get("sides-supported")))
 
         return {
             "online": True,
             "state": state,
             "state_reasons": reasons,
             "state_message": str(attrs.get("printer-state-message") or ""),
-            "make_and_model": str(attrs.get("printer-make-and-model") or "Brother DCP-L2550DN"),
+            "make_and_model": str(attrs.get("printer-make-and-model") or attrs.get("printer-info") or "Network Printer"),
             "accepting_jobs": bool(attrs.get("printer-is-accepting-jobs", True)),
             "queued_job_count": int(attrs.get("queued-job-count") or 0),
             "uptime_seconds": attrs.get("printer-up-time"),
             "toner_level": toner_level,
             "drum_level": drum_level,
             "markers": markers,
-            "supports_duplex": any("two-sided" in str(s) for s in _as_list(attrs.get("sides-supported"))),
+            "supports_color": supports_color,
+            "supports_duplex": supports_duplex,
         }
+
+    # Backwards-compatible alias
+    async def get_brother_status(self, http_url: str) -> dict[str, Any]:
+        return await self.get_printer_status(http_url)
 
     async def get_jobs(self, http_url: str, which_jobs: str = "all", limit: int = 200) -> list[dict[str, Any]]:
         attrs: list[tuple[int, str, Any]] = [
@@ -445,6 +534,7 @@ class IppClient:
         copies: int = 1,
         sides: str = "one-sided",
         media: str = "iso_a4_210x297mm",
+        color_mode: str = "auto",
     ) -> dict[str, Any]:
         """Directly submit an IPP Print-Job (used as fallback when CUPS is unavailable)."""
         op_attrs: list[tuple[int, str, Any]] = [
@@ -458,6 +548,8 @@ class IppClient:
             (TAG_KEYWORD, "sides", sides),
             (TAG_KEYWORD, "media", media),
         ]
+        if color_mode in ("color", "monochrome"):
+            job_attrs.append((TAG_KEYWORD, "print-color-mode", color_mode))
         payload = build_ipp_request(
             OP_PRINT_JOB,
             op_attrs,

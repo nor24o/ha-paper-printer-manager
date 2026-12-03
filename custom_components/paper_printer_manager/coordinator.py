@@ -114,11 +114,13 @@ class PaperPrinterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def device_info(self) -> DeviceInfo:
         data = self.data or {}
+        model = data.get("make_and_model") or "Network Printer"
+        vendor = model.split()[0] if model else "Generic"
         return DeviceInfo(
             identifiers={(DOMAIN, self.entry_id)},
-            name=data.get("printer_name") or "Brother DCP-L2550DN (Manager)",
-            manufacturer="Brother",
-            model=data.get("make_and_model") or "DCP-L2550DN",
+            name=data.get("printer_name") or "Paper Printer Manager",
+            manufacturer=vendor,
+            model=model,
             sw_version=data.get("version"),
             configuration_url=self.api.base_url,
         )

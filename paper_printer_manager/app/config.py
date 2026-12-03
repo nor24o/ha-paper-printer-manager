@@ -134,9 +134,11 @@ def is_tailscale_ip(host: str | None) -> bool:
 class AppConfig:
     printer_host: str = "192.168.1.50"
     printer_uri: str = ""
-    printer_name: str = "Brother DCP-L2550DN (Manager)"
-    queue_name: str = "brother_dcp_l2550dn"
+    printer_name: str = "Network Printer (Manager)"
+    queue_name: str = "paper_printer"
     printer_location: str = "Home Office"
+    printer_color_mode: str = "auto"
+    printer_duplex_mode: str = "auto"
     web_port: int = 8099
     cups_port: int = 631
     enable_mdns: bool = True
@@ -260,9 +262,11 @@ class AppConfig:
         cfg = cls(
             printer_host=str(get_val("printer_host", "192.168.1.50")).strip(),
             printer_uri=str(get_val("printer_uri", "")).strip(),
-            printer_name=str(get_val("printer_name", "Brother DCP-L2550DN (Manager)")).strip(),
-            queue_name=str(get_val("queue_name", "brother_dcp_l2550dn")).strip(),
+            printer_name=str(get_val("printer_name", "Network Printer (Manager)")).strip(),
+            queue_name=str(get_val("queue_name", "paper_printer")).strip(),
             printer_location=str(get_val("printer_location", "Home Office")).strip(),
+            printer_color_mode=str(get_val("printer_color_mode", "auto")).strip().lower() or "auto",
+            printer_duplex_mode=str(get_val("printer_duplex_mode", "auto")).strip().lower() or "auto",
             web_port=_parse_int(get_val("web_port", 8099), 8099),
             cups_port=_parse_int(get_val("cups_port", 631), 631),
             enable_mdns=_parse_bool(get_val("enable_mdns", True), True),

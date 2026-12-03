@@ -113,12 +113,34 @@
     const scanner = data.scanner || {};
     const scansSum = data.scans_summary || {};
 
-    $("headerPrinterName").textContent = conn.printer_name || "Brother DCP-L2550DN";
+    const displayName = conn.printer_name || "Paper Printer Manager";
+    $("headerPrinterName").textContent = displayName;
+    document.title = `${displayName} — Print Manager`;
+
+    const submitBtn = $("btnSubmitPrint");
+    if (submitBtn && !submitBtn.disabled) {
+      submitBtn.textContent = `🖨️ Send to ${displayName}`;
+    }
 
     const badge = $("printerStatusBadge");
     const st = p.online ? (p.state || "idle") : "offline";
     badge.className = `status-pill status-${st}`;
     badge.textContent = p.online ? st : "offline";
+
+    const modelChip = $("printerModelChip");
+    if (p.make_and_model && p.make_and_model !== displayName) {
+      modelChip.textContent = p.make_and_model;
+      modelChip.classList.remove("hidden");
+    } else {
+      modelChip.classList.add("hidden");
+    }
+
+    const capsChip = $("printerCapsChip");
+    const caps = [];
+    caps.push(p.supports_color ? "Color" : "Mono");
+    if (p.supports_duplex) caps.push("Duplex");
+    capsChip.textContent = caps.join(" • ");
+    capsChip.classList.remove("hidden");
 
     const lcd = p.lcd_display || p.state_message || (p.state_reasons || []).join(", ");
     $("printerLcdText").textContent = lcd ? `• ${lcd}` : "";
@@ -142,25 +164,70 @@
       holdBtn.classList.remove("btn-active-warn");
     }
 
-    // Toner & Drum
-    const toner = p.toner_level;
-    $("metricToner").textContent = toner != null ? `${Math.round(toner)}%` : "—";
-    const barToner = $("barToner");
-    barToner.style.width = toner != null ? `${Math.max(2, Math.min(100, toner))}%` : "0%";
-    barToner.classList.toggle("bar-low", toner != null && toner <= 15);
+    // Dynamic Universal Supplies + Core Telemetry Cards
+    const supplyCards = [];
+    const supplies = Array.isArray(p.supplies) ? p.supplies.filter((m) => m.level != null) : [];
+    if (supplies.length) {
+      supplies.slice(0, 6).forEach((sup) => {
+        const pct = Math.max(0, Math.min(100, Math.round(sup.level)));
+        const isLow = pct <= 15;
+        const barColor = sup.color || "#38bdf8";
+        const barStyle = isLow
+          ? `width:${Math.max(3, pct)}%`
+          : `width:${Math.max(3, pct)}%;background:${barColor};box-shadow:0 0 12px ${barColor}88`;
+        supplyCards.push(`
+          <div class="metric-card">
+            <div class="metric-label" title="${escapeHtml(sup.name)}">${escapeHtml(sup.name)}</div>
+            <div class="metric-value">${pct}%</div>
+            <div class="progress-track"><div class="progress-bar ${isLow ? "bar-low" : ""}" style="${barStyle}"></div></div>
+          </div>
+        `);
+      });
+    } else {
+      const toner = p.toner_level;
+      const tPct = toner != null ? Math.max(0, Math.min(100, Math.round(toner))) : null;
+      supplyCards.push(`
+        <div class="metric-card">
+          <div class="metric-label">Primary Toner / Ink</div>
+          <div class="metric-value">${tPct != null ? `${tPct}%` : "—"}</div>
+          <div class="progress-track"><div class="progress-bar ${tPct != null && tPct <= 15 ? "bar-low" : ""}" style="width:${tPct != null ? Math.max(3, tPct) : 0}%"></div></div>
+        </div>
+      `);
+      if (p.drum_level != null) {
+        const dPct = Math.max(0, Math.min(100, Math.round(p.drum_level)));
+        supplyCards.push(`
+          <div class="metric-card">
+            <div class="metric-label">Drum Unit Life</div>
+            <div class="metric-value">${dPct}%</div>
+            <div class="progress-track"><div class="progress-bar ${dPct <= 15 ? "bar-low" : ""}" style="width:${Math.max(3, dPct)}%;background:#10b981;box-shadow:0 0 12px #10b98188"></div></div>
+          </div>
+        `);
+      }
+    }
 
-    const drum = p.drum_level;
-    $("metricDrum").textContent = drum != null ? `${Math.round(drum)}%` : "—";
-    const barDrum = $("barDrum");
-    barDrum.style.width = drum != null ? `${Math.max(2, Math.min(100, drum))}%` : "0%";
-    barDrum.classList.toggle("bar-low", drum != null && drum <= 15);
+    const storage = scansSum.storage || { mode: "local", connected: true };
+    const scansSub = storage.mode === "remote_ftp"
+      ? (storage.connected ? "Remote FTP Connected" : "Remote FTP Error")
+      : `Scanner: ${scanner.online ? scanner.state : "Offline"}`;
 
-    $("metricActiveJobs").textContent = s.active_jobs ?? 0;
-    $("metricHeldJobs").textContent = `${s.held_jobs ?? 0} held for approval`;
-    $("metricPagesToday").textContent = s.pages_today ?? 0;
-    $("metricLifetimePages").textContent = `Today • Lifetime: ${p.lifetime_pages != null ? p.lifetime_pages.toLocaleString() : "—"}`;
-    $("metricScansCount").textContent = scansSum.count ?? 0;
-    $("metricScannerState").textContent = `Scanner: ${scanner.online ? scanner.state : "Offline"}`;
+    supplyCards.push(`
+      <div class="metric-card">
+        <div class="metric-label">Active Queue</div>
+        <div class="metric-value">${s.active_jobs ?? 0}</div>
+        <div class="metric-sub">${s.held_jobs ?? 0} held for approval</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Pages Printed</div>
+        <div class="metric-value">${s.pages_today ?? 0}</div>
+        <div class="metric-sub">Today • Lifetime: ${p.lifetime_pages != null ? p.lifetime_pages.toLocaleString() : "—"}</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Scans Storage</div>
+        <div class="metric-value">${scansSum.count ?? 0}</div>
+        <div class="metric-sub">${escapeHtml(scansSub)}</div>
+      </div>
+    `);
+    $("metricsGrid").innerHTML = supplyCards.join("");
 
     const qBadge = $("tabQueueBadge");
     if ((s.active_jobs ?? 0) > 0) {
@@ -183,7 +250,6 @@
 
     // Scans dir label & storage badge
     $("scansDirPath").textContent = scansSum.scans_dir || "/share/scans";
-    const storage = scansSum.storage || { mode: "local", connected: true };
     const storageBadge = $("scansStorageBadge");
     if (storage.mode === "remote_ftp") {
       storageBadge.textContent = storage.connected
@@ -199,8 +265,9 @@
 
     // Connect panel
     $("connMdnsStatus").textContent = conn.mdns_enabled ? `Active (${conn.mdns_backend})` : "Disabled";
-    $("connPrinterName").textContent = conn.printer_name || "Brother DCP-L2550DN (Manager)";
-    $("connPrinterNameInline").textContent = conn.printer_name || "Brother DCP-L2550DN (Manager)";
+    $("connPrinterName").textContent = displayName;
+    $("connPrinterNameInline").textContent = displayName;
+    $("connDetectedModel").textContent = p.make_and_model || "Not detected yet";
     $("connLanIpp").textContent = conn.lan_ipp_url || "—";
     $("connLanWeb").textContent = conn.lan_web_url || "Disabled";
 
@@ -211,7 +278,7 @@
       $("connTailscaleIpp").textContent = conn.tailscale_ipp_url || "—";
     } else {
       $("connTailscaleIp").textContent = "Not detected on host (replace <tailscale-ip> with your HA Tailscale IP)";
-      const q = conn.queue_name || "brother_dcp_l2550dn";
+      const q = conn.queue_name || "paper_printer";
       const cp = conn.cups_port || 631;
       const wp = conn.web_port || 8099;
       $("connTailscaleAndroid").textContent = cp === 631 ? `<tailscale-ip>/printers/${q}` : `<tailscale-ip>:${cp}/printers/${q}`;
@@ -555,7 +622,7 @@
     const updateFileLabel = (file) => {
       if (file) {
         $("dropzoneTitle").textContent = file.name;
-        $("dropzoneSub").textContent = `${fmtBytes(file.size)} • Ready to send to Brother DCP-L2550DN`;
+        $("dropzoneSub").textContent = `${fmtBytes(file.size)} • Ready to print`;
       } else {
         $("dropzoneTitle").textContent = "Tap to choose a file or drag & drop here";
         $("dropzoneSub").textContent = "Up to 100 MB • Archived automatically for 1-click reprint";
@@ -597,6 +664,7 @@
         fd.append("file", file);
         fd.append("title", $("printTitle").value.trim());
         fd.append("copies", $("printCopies").value);
+        fd.append("color_mode", $("printColorMode").value);
         fd.append("sides", $("printSides").value);
         fd.append("media", $("printMedia").value);
         fd.append("page_ranges", $("printPageRanges").value.trim());
@@ -614,7 +682,8 @@
         showToast(err.message, "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = "🖨️ Send to Brother DCP-L2550DN";
+        const name = state.status?.connection?.printer_name || "Printer";
+        btn.textContent = `🖨️ Send to ${name}`;
       }
     });
 
@@ -711,6 +780,7 @@
       const target = $("reprintTargetId").value;
       const payload = {
         copies: parseInt($("reprintCopies").value, 10) || 1,
+        color_mode: $("reprintColorMode").value,
         sides: $("reprintSides").value,
         media: $("reprintMedia").value,
       };
@@ -850,6 +920,59 @@
         URL.revokeObjectURL(url);
       } catch (err) {
         showToast(err.message, "err");
+      }
+    });
+
+    $("btnDiscoverPrinters").addEventListener("click", async () => {
+      const btn = $("btnDiscoverPrinters");
+      const listEl = $("discoveredPrintersList");
+      btn.disabled = true;
+      btn.textContent = "Scanning LAN…";
+      listEl.innerHTML = `<div class="muted-text">Listening for IPP / AirPrint / Mopria printers on your local network (3s)…</div>`;
+      try {
+        const res = await apiFetch("api/discover?timeout=3");
+        const printers = res.printers || [];
+        if (!printers.length) {
+          listEl.innerHTML = `<div class="empty-state">No other IPP/AirPrint printers responded to mDNS right now. You can still configure any printer manually by IP address in the add-on Configuration tab.</div>`;
+        } else {
+          listEl.innerHTML = printers
+            .map(
+              (pr) => `
+              <div class="discovered-item">
+                <div>
+                  <div class="job-title">${escapeHtml(pr.name)}</div>
+                  <div class="job-meta">
+                    <span>${escapeHtml(pr.model)}</span>
+                    <span class="cap-chip">${pr.color ? "Color" : "Mono"}</span>
+                    ${pr.duplex ? `<span class="cap-chip">Duplex</span>` : ""}
+                    ${pr.escl_scanner ? `<span class="cap-chip">AirScan</span>` : ""}
+                  </div>
+                  <div style="margin-top:6px;"><code>${escapeHtml(pr.uri)}</code></div>
+                </div>
+                <div class="row-actions">
+                  <button class="btn btn-secondary btn-xs" data-copy-raw="${escapeHtml(pr.host)}">Copy IP (${escapeHtml(pr.host)})</button>
+                  <button class="btn btn-ghost btn-xs" data-copy-raw="${escapeHtml(pr.uri)}">Copy URI</button>
+                </div>
+              </div>`
+            )
+            .join("");
+        }
+      } catch (err) {
+        listEl.innerHTML = `<div class="empty-state">Discovery error: ${escapeHtml(err.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔎 Scan Network for Printers";
+      }
+    });
+
+    $("discoveredPrintersList").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-copy-raw]");
+      if (!btn) return;
+      try {
+        await navigator.clipboard.writeText(btn.dataset.copyRaw);
+        showToast(`Copied: ${btn.dataset.copyRaw}`);
+      } catch {
+        showToast("Copy failed", "err");
       }
     });
 

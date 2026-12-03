@@ -1,10 +1,10 @@
 {
   "domain": "paper_printer_manager",
-  "name": "Paper Printer Manager (Brother DCP-L2550DN)",
+  "name": "Paper Printer Manager",
   "codeowners": ["@nor24o"],
   "config_flow": true,
   "documentation": "https://github.com/nor24o/ha-paper-printer-manager",
   "iot_class": "local_polling",
   "requirements": [],
-  "version": "1.0.0"
+  "version": "1.2.0"
 }

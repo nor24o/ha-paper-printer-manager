@@ -20,7 +20,8 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from .config import AppConfig, is_tailscale_ip
 from .database import Database, utc_now_iso
 from .ipp_client import JOB_STATE_MAP, IppClient
-from .snmp_client import poll_brother_snmp
+from .mdns_manager import write_avahi_service_file
+from .snmp_client import poll_printer_snmp
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +289,8 @@ class CupsPrintManager:
 
         self.cups_available: bool = False
         self.cups_driver_mode: str = "uninitialized"
+        self.detected_ipp_url: str | None = None
+        self._last_mdns_sig: tuple[Any, ...] | None = None
         self.queue_paused: bool = False
         self.hold_new_jobs: bool = cfg.hold_new_jobs_by_default
         self.hardware_status: dict[str, Any] = {
@@ -295,7 +298,7 @@ class CupsPrintManager:
             "state": "unknown",
             "state_reasons": [],
             "state_message": "Not polled yet",
-            "make_and_model": "Brother DCP-L2550DN",
+            "make_and_model": cfg.printer_name or "Network Printer",
             "lcd_display": "",
             "toner_level": None,
             "drum_level": None,
@@ -303,12 +306,30 @@ class CupsPrintManager:
             "lifetime_pages": None,
             "uptime_seconds": None,
             "accepting_jobs": False,
-            "supports_duplex": True,
+            "supports_color": cfg.printer_color_mode == "color",
+            "supports_duplex": cfg.printer_duplex_mode != "simplex",
+            "supplies": [],
+            "markers": [],
             "ipp_ok": False,
             "snmp_ok": False,
             "last_polled_at": None,
         }
         self._sync_lock = asyncio.Lock()
+
+    @property
+    def active_ipp_url(self) -> str:
+        return self.detected_ipp_url or self.cfg.brother_ipp_url
+
+    @property
+    def active_cups_uri(self) -> str:
+        if self.cfg.printer_uri.strip():
+            return self.cfg.printer_uri.strip()
+        if self.detected_ipp_url:
+            if self.detected_ipp_url.startswith("http://"):
+                return "ipp://" + self.detected_ipp_url[len("http://") :]
+            if self.detected_ipp_url.startswith("https://"):
+                return "ipps://" + self.detected_ipp_url[len("https://") :]
+        return self.cfg.effective_printer_uri
 
     async def initialize(self) -> None:
         """Load persisted runtime switches and check CUPS availability."""
@@ -345,7 +366,7 @@ class CupsPrintManager:
         return rc == 0
 
     async def ensure_cups_queue(self, force_reconfigure: bool = False) -> dict[str, Any]:
-        """Provision or refresh the Brother DCP-L2550DN CUPS queue."""
+        """Provision or refresh the universal CUPS print queue (IPP Everywhere + multi-vendor fallback)."""
         self.cups_available = await self._check_cups_running()
         if not self.cups_available:
             return {"ok": False, "mode": "direct_ipp", "message": "CUPS scheduler is not running"}
@@ -354,7 +375,13 @@ class CupsPrintManager:
         if rc_exists == 0 and not force_reconfigure and self.cups_driver_mode == "everywhere":
             return {"ok": True, "mode": self.cups_driver_mode, "message": "Queue already configured"}
 
-        uri = self.cfg.effective_printer_uri
+        # If no custom printer_uri is forced, probe standard IPP endpoints (/ipp/print, /ipp/printer, /ipp, /)
+        if not self.cfg.printer_uri.strip() and not self.detected_ipp_url:
+            probed = await self.ipp.probe_printer_ipp_url(self.cfg.printer_host)
+            if probed:
+                self.detected_ipp_url = probed
+
+        uri = self.active_cups_uri
         base_args = [
             "lpadmin",
             "-p",
@@ -372,7 +399,7 @@ class CupsPrintManager:
             "printer-error-policy=retry-job",
         ]
 
-        # 1. Preferred: IPP Everywhere (driverless native Brother DCP-L2550DN PPD)
+        # 1. Preferred: IPP Everywhere (works driverlessly across HP, Canon, Epson, Brother, Xerox, Kyocera, Ricoh, Samsung)
         if uri.startswith(("ipp://", "ipps://")):
             rc, _, err = await self._run_cmd(base_args + ["-m", "everywhere"], timeout=12.0)
             if rc == 0:
@@ -382,13 +409,23 @@ class CupsPrintManager:
                 return {"ok": True, "mode": "everywhere", "message": "Configured via IPP Everywhere"}
             logger.warning("IPP Everywhere setup deferred (%s); trying fallback driver", err.strip())
 
-        # 2. Fallback: brlaser driver for Brother DCP-L2550DN / L2540DW series
+        # 2. Universal fallback: match detected model/vendor PPD if available, else Generic PDF/PCL/PS
         rc_lpinfo, out_lpinfo, _ = await self._run_cmd(["lpinfo", "-m"], timeout=10.0)
         fallback_model = "drv:///sample.drv/generic.ppd"
         if rc_lpinfo == 0:
-            for pattern in ("DCP-L2550", "DCP-L2540", "HL-L2350", "brlaser", "generic.ppd"):
+            model_hint = f"{self.hardware_status.get('make_and_model', '')} {self.cfg.printer_name}".lower()
+            search_patterns: list[str] = []
+            if "brother" in model_hint:
+                search_patterns.extend(["dcp-l2550", "dcp-l2540", "hl-l2350", "brlaser"])
+            elif "epson" in model_hint:
+                search_patterns.extend(["escpr"])
+            elif "samsung" in model_hint or "xerox" in model_hint:
+                search_patterns.extend(["splix"])
+            search_patterns.extend(["generic-pdf", "generpcl.ppd", "generic.ppd"])
+
+            for pattern in search_patterns:
                 for line in out_lpinfo.splitlines():
-                    if pattern.lower() in line.lower():
+                    if pattern in line.lower():
                         fallback_model = line.split()[0]
                         break
                 else:
@@ -446,34 +483,48 @@ class CupsPrintManager:
         return {"hold_new_jobs": self.hold_new_jobs}
 
     # ------------------------------------------------------------------
-    # Hardware Telemetry Polling (IPP + SNMP)
+    # Hardware Telemetry Polling (Universal IPP + SNMP)
     # ------------------------------------------------------------------
     async def poll_hardware(self) -> dict[str, Any]:
-        """Poll Brother DCP-L2550DN via IPP and SNMP and merge telemetry."""
+        """Poll any IPP / SNMP network printer and merge supplies, status, and capabilities."""
         ipp_data: dict[str, Any] | None = None
         snmp_data: dict[str, Any] | None = None
 
         try:
-            ipp_data = await self.ipp.get_brother_status(self.cfg.brother_ipp_url)
+            ipp_data = await self.ipp.get_printer_status(self.active_ipp_url)
         except Exception as exc:
-            logger.debug("Brother IPP poll failed (%s): %s", self.cfg.brother_ipp_url, exc)
+            logger.debug("Printer IPP poll failed (%s): %s", self.active_ipp_url, exc)
+            # If default path failed and user didn't force a custom URI, probe alternate standard IPP paths
+            if not self.cfg.printer_uri.strip():
+                probed = await self.ipp.probe_printer_ipp_url(self.cfg.printer_host)
+                if probed and probed != self.active_ipp_url:
+                    self.detected_ipp_url = probed
+                    try:
+                        ipp_data = await self.ipp.get_printer_status(probed)
+                    except Exception:
+                        pass
 
         if self.cfg.snmp_enabled:
             try:
-                snmp_data = await poll_brother_snmp(
+                snmp_data = await poll_printer_snmp(
                     self.cfg.printer_host,
                     community=self.cfg.snmp_community,
                     timeout=3.0,
                 )
             except Exception as exc:
-                logger.debug("Brother SNMP poll failed (%s): %s", self.cfg.printer_host, exc)
+                logger.debug("Printer SNMP poll failed (%s): %s", self.cfg.printer_host, exc)
 
         online = bool(ipp_data or snmp_data)
         prev = self.hardware_status
 
-        # Upgrade fallback CUPS driver automatically once the Brother printer comes online
+        # Upgrade fallback CUPS driver automatically once the printer comes online
         if ipp_data and self.cups_available and self.cups_driver_mode.startswith("fallback"):
             asyncio.create_task(self.ensure_cups_queue(force_reconfigure=True))
+
+        # Merge supplies: prefer SNMP when populated with levels, else IPP markers with levels
+        snmp_supplies = [s for s in (snmp_data or {}).get("supplies", []) if s.get("level") is not None]
+        ipp_supplies = [m for m in (ipp_data or {}).get("markers", []) if m.get("level") is not None]
+        supplies = snmp_supplies if snmp_supplies else (ipp_supplies if ipp_supplies else prev.get("supplies", []))
 
         toner = (
             snmp_data.get("toner_level")
@@ -492,6 +543,44 @@ class CupsPrintManager:
         )
         lcd_display = (snmp_data.get("lcd_display") if snmp_data else "") or ""
 
+        make_and_model = (
+            (ipp_data or {}).get("make_and_model")
+            or (snmp_data or {}).get("device_descr")
+            or (snmp_data or {}).get("sys_descr")
+            or prev.get("make_and_model")
+            or self.cfg.printer_name
+            or "Network Printer"
+        )
+
+        detected_color = bool(
+            (ipp_data or {}).get("supports_color")
+            or any(s.get("role") in ("cyan", "magenta", "yellow") for s in supplies)
+        )
+        if self.cfg.printer_color_mode == "color":
+            supports_color = True
+        elif self.cfg.printer_color_mode == "mono":
+            supports_color = False
+        else:
+            supports_color = detected_color
+
+        if self.cfg.printer_duplex_mode == "duplex":
+            supports_duplex = True
+        elif self.cfg.printer_duplex_mode == "simplex":
+            supports_duplex = False
+        else:
+            supports_duplex = bool((ipp_data or {}).get("supports_duplex", prev.get("supports_duplex", True)))
+
+        # Refresh Avahi XML automatically if detected printer model/color/duplex changed
+        mdns_sig = (make_and_model, supports_color, supports_duplex)
+        if online and self.cfg.enable_mdns and self.cfg.avahi_active and mdns_sig != self._last_mdns_sig:
+            self._last_mdns_sig = mdns_sig
+            write_avahi_service_file(
+                self.cfg,
+                make_and_model=make_and_model,
+                supports_color=supports_color,
+                supports_duplex=supports_duplex,
+            )
+
         state = "offline"
         reasons: list[str] = []
         state_msg = ""
@@ -506,7 +595,7 @@ class CupsPrintManager:
         if self.queue_paused and online and state == "idle":
             state = "paused"
 
-        problem_keywords = ("jam", "empty", "open", "error", "fault", "offline", "stopped", "toner-empty")
+        problem_keywords = ("jam", "empty", "open", "error", "fault", "offline", "stopped", "toner-empty", "ink-empty")
         has_problem = (not online) or any(
             any(kw in r.lower() for kw in problem_keywords) for r in reasons
         )
@@ -517,11 +606,7 @@ class CupsPrintManager:
             "state_reasons": reasons,
             "state_message": state_msg,
             "problem": has_problem,
-            "make_and_model": (
-                (ipp_data or {}).get("make_and_model")
-                or (snmp_data or {}).get("sys_descr")
-                or "Brother DCP-L2550DN"
-            ),
+            "make_and_model": make_and_model,
             "lcd_display": lcd_display,
             "toner_level": toner,
             "drum_level": drum,
@@ -529,7 +614,9 @@ class CupsPrintManager:
             "lifetime_pages": lifetime_pages,
             "uptime_seconds": (snmp_data or {}).get("uptime_seconds") or (ipp_data or {}).get("uptime_seconds"),
             "accepting_jobs": bool((ipp_data or {}).get("accepting_jobs", online)),
-            "supports_duplex": bool((ipp_data or {}).get("supports_duplex", True)),
+            "supports_color": supports_color,
+            "supports_duplex": supports_duplex,
+            "supplies": supplies,
             "markers": (ipp_data or {}).get("markers", []),
             "ipp_ok": ipp_data is not None,
             "snmp_ok": snmp_data is not None,
@@ -556,6 +643,7 @@ class CupsPrintManager:
         copies: int = 1,
         sides: str = "one-sided",
         media: str = "iso_a4_210x297mm",
+        color_mode: str = "auto",
         page_ranges: str | None = None,
         orientation: str = "auto",
         fit_to_page: bool = True,
@@ -565,6 +653,7 @@ class CupsPrintManager:
         """Convert (unless raw), archive, and dispatch a document to CUPS (or direct IPP fallback)."""
         norm_media = normalize_media(media)
         norm_sides = normalize_sides(sides)
+        norm_color = color_mode if color_mode in ("auto", "color", "monochrome") else "auto"
         copies = max(1, min(99, int(copies)))
 
         if raw_passthrough:
@@ -621,6 +710,7 @@ class CupsPrintManager:
                     copies=copies,
                     sides=norm_sides,
                     media=norm_media,
+                    color_mode=norm_color,
                     page_ranges=page_ranges,
                     fit_to_page=fit_to_page,
                     hold=should_hold,
@@ -641,7 +731,7 @@ class CupsPrintManager:
             else:
                 # Direct IPP fallback (useful in non-CUPS / dev / lightweight environments)
                 res = await self.ipp.print_document_direct(
-                    self.cfg.brother_ipp_url,
+                    self.active_ipp_url,
                     doc_bytes,
                     title=job["title"],
                     user=origin_user or "paper-printer-manager",
@@ -649,6 +739,7 @@ class CupsPrintManager:
                     copies=copies,
                     sides=norm_sides,
                     media=norm_media,
+                    color_mode=norm_color,
                 )
                 job = await self.db.update_job(
                     job["id"],
@@ -689,6 +780,7 @@ class CupsPrintManager:
         copies: int,
         sides: str,
         media: str,
+        color_mode: str = "auto",
         page_ranges: str | None,
         fit_to_page: bool,
         hold: bool,
@@ -709,6 +801,8 @@ class CupsPrintManager:
             "-o",
             f"media={CUPS_MEDIA_KEYWORD.get(media, 'A4')}",
         ]
+        if color_mode in ("color", "monochrome"):
+            cmd.extend(["-o", f"print-color-mode={color_mode}"])
         if fit_to_page and not raw_passthrough:
             cmd.extend(["-o", "fit-to-page"])
         if page_ranges and page_ranges.strip():
@@ -768,7 +862,7 @@ class CupsPrintManager:
             if not fpath.exists():
                 raise FileNotFoundError("Archived document no longer exists")
             res = await self.ipp.print_document_direct(
-                self.cfg.brother_ipp_url,
+                self.active_ipp_url,
                 fpath.read_bytes(),
                 title=job["title"],
                 copies=job["copies"],
@@ -793,6 +887,7 @@ class CupsPrintManager:
         copies: int | None = None,
         sides: str | None = None,
         media: str | None = None,
+        color_mode: str = "auto",
         origin_host: str = "reprint",
     ) -> dict[str, Any]:
         job = await self.db.get_job(job_id)
@@ -815,6 +910,7 @@ class CupsPrintManager:
             copies=copies if copies is not None else int(job.get("copies") or 1),
             sides=sides or job.get("sides") or "one-sided",
             media=media or job.get("media") or "iso_a4_210x297mm",
+            color_mode=color_mode,
             hold=False,
             raw_passthrough=is_raw_raster,
         )

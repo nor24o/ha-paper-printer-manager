@@ -12,6 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     avahi-daemon \
     avahi-utils \
     printer-driver-brlaser \
+    printer-driver-escpr \
+    printer-driver-splix \
     poppler-utils \
     ghostscript \
     jq \

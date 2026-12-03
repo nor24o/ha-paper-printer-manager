@@ -124,7 +124,7 @@ def parse_escl_capabilities_xml(xml_text: str) -> dict[str, Any]:
     formats = _find_all_texts(root, "DocumentFormat")
     color_modes = _find_all_texts(root, "ColorMode")
     return {
-        "make_and_model": _find_text(root, "MakeAndModel") or "Brother DCP-L2550DN",
+        "make_and_model": _find_text(root, "MakeAndModel") or "Network Scanner",
         "sources": [s for s, present in (("Platen", has_platen), ("Feeder", has_adf)) if present]
         or ["Platen", "Feeder"],
         "resolutions": resolutions or [150, 200, 300, 600],
@@ -134,7 +134,7 @@ def parse_escl_capabilities_xml(xml_text: str) -> dict[str, Any]:
 
 
 class EsclScannerClient:
-    """Async AirScan/eSCL client for triggering scans on Brother DCP-L2550DN."""
+    """Async AirScan/eSCL client for triggering scans on any Mopria/AirScan network multifunction printer."""
 
     def __init__(self, cfg: AppConfig) -> None:
         self.cfg = cfg
@@ -163,7 +163,7 @@ class EsclScannerClient:
 
     async def get_capabilities(self) -> dict[str, Any]:
         default_caps = {
-            "make_and_model": "Brother DCP-L2550DN",
+            "make_and_model": "Network Scanner",
             "sources": ["Platen", "Feeder"],
             "resolutions": [150, 200, 300, 600],
             "formats": ["application/pdf", "image/jpeg"],

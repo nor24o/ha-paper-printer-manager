@@ -144,3 +144,42 @@ def test_tailscale_cgnat_detection() -> None:
     assert is_tailscale_ip("192.168.1.50") is False
     assert is_tailscale_ip("10.0.0.5") is False
     assert is_tailscale_ip("not-an-ip") is False
+
+
+def test_universal_color_printer_avahi_and_tlv_supplies() -> None:
+    cfg = AppConfig(
+        printer_host="192.168.1.88",
+        printer_name="HP Color LaserJet (Manager)",
+        queue_name="hp_color_laserjet",
+        printer_color_mode="auto",
+        printer_duplex_mode="auto",
+        cups_port=631,
+        web_port=8099,
+    )
+    xml_str = render_avahi_service_xml(
+        cfg,
+        lan_ip="192.168.1.20",
+        make_and_model="HP Color LaserJet Pro M454dw",
+        supports_color=True,
+        supports_duplex=True,
+    )
+    root = ET.fromstring(xml_str)
+    service = root.find("service")
+    assert service is not None
+    txt = {el.text.split("=", 1)[0]: el.text.split("=", 1)[1] for el in service.findall("txt-record") if el.text}
+    assert txt["Color"] == "T"
+    assert txt["Duplex"] == "T"
+    assert txt["usb_MFG"] == "HP"
+    assert txt["product"] == "(HP Color LaserJet Pro M454dw)"
+
+    # Verify color Brother TLV decodes CMYK + Drum cleanly
+    color_tlv = (
+        b"\x6f\x01\x04" + (8000).to_bytes(4, "big")
+        + b"\x70\x01\x04" + (5500).to_bytes(4, "big")
+        + b"\x71\x01\x04" + (4000).to_bytes(4, "big")
+        + b"\x72\x01\x04" + (9000).to_bytes(4, "big")
+        + b"\x41\x01\x04" + (7500).to_bytes(4, "big")
+    )
+    parsed = parse_brother_maintenance_tlv(color_tlv)
+    roles = {s["role"]: s["level"] for s in parsed["supplies"]}
+    assert roles == {"black": 80.0, "cyan": 55.0, "magenta": 40.0, "yellow": 90.0, "drum": 75.0}

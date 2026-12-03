@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f172a" />
-  <title>Paper Printer Manager — Brother DCP-L2550DN</title>
+  <meta name="theme-color" content="#071021" />
+  <title>Paper Printer Manager</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="./static/styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Header -->
+    <!-- Frosted Glass Top Header -->
     <header class="topbar">
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">
@@ -21,9 +21,11 @@
           </svg>
         </div>
         <div>
-          <h1 id="headerPrinterName">Brother DCP-L2550DN</h1>
+          <h1 id="headerPrinterName">Paper Printer Manager</h1>
           <div class="brand-sub">
             <span id="printerStatusBadge" class="status-pill status-unknown">Connecting…</span>
+            <span id="printerModelChip" class="cap-chip hidden"></span>
+            <span id="printerCapsChip" class="cap-chip hidden"></span>
             <span id="printerLcdText" class="muted-text"></span>
           </div>
         </div>
@@ -42,36 +44,31 @@
       </div>
     </header>
 
-    <!-- Hardware & Telemetry Strip -->
-    <section class="metrics-grid" aria-label="Printer Telemetry">
+    <!-- Dynamic Universal Supplies & Telemetry Strip -->
+    <section class="metrics-grid" id="metricsGrid" aria-label="Printer Telemetry">
       <div class="metric-card">
-        <div class="metric-label">Black Toner</div>
-        <div class="metric-value" id="metricToner">—</div>
-        <div class="progress-track"><div class="progress-bar" id="barToner" style="width:0%"></div></div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">Drum Unit Life</div>
-        <div class="metric-value" id="metricDrum">—</div>
-        <div class="progress-track"><div class="progress-bar bar-drum" id="barDrum" style="width:0%"></div></div>
+        <div class="metric-label">Primary Supply</div>
+        <div class="metric-value">—</div>
+        <div class="progress-track"><div class="progress-bar" style="width:0%"></div></div>
       </div>
       <div class="metric-card">
         <div class="metric-label">Active Queue</div>
-        <div class="metric-value" id="metricActiveJobs">0</div>
-        <div class="metric-sub" id="metricHeldJobs">0 held for approval</div>
+        <div class="metric-value">0</div>
+        <div class="metric-sub">0 held for approval</div>
       </div>
       <div class="metric-card">
         <div class="metric-label">Pages Printed</div>
-        <div class="metric-value" id="metricPagesToday">0</div>
-        <div class="metric-sub" id="metricLifetimePages">Today • Lifetime: —</div>
+        <div class="metric-value">0</div>
+        <div class="metric-sub">Today • Lifetime: —</div>
       </div>
       <div class="metric-card">
-        <div class="metric-label">Scans Folder</div>
-        <div class="metric-value" id="metricScansCount">0</div>
-        <div class="metric-sub" id="metricScannerState">Scanner: —</div>
+        <div class="metric-label">Scans Storage</div>
+        <div class="metric-value">0</div>
+        <div class="metric-sub">Scanner: —</div>
       </div>
     </section>
 
-    <!-- Primary Tab Navigation -->
+    <!-- Frosted Pill Navigation Dock -->
     <nav class="tabs" role="tablist">
       <button class="tab-btn active" data-tab="print" role="tab">🖨️ Print</button>
       <button class="tab-btn" data-tab="history" role="tab">
@@ -80,7 +77,7 @@
       <button class="tab-btn" data-tab="scans" role="tab">
         📄 Scans <span id="tabScansBadge" class="badge">0</span>
       </button>
-      <button class="tab-btn" data-tab="connect" role="tab">📡 Android &amp; Tailscale</button>
+      <button class="tab-btn" data-tab="connect" role="tab">📡 Devices &amp; Tailscale</button>
       <button class="tab-btn" data-tab="activity" role="tab">🕒 Activity</button>
     </nav>
 
@@ -89,7 +86,7 @@
       <div class="two-col">
         <section class="card">
           <h2>Upload &amp; Print Document</h2>
-          <p class="card-desc">Supports PDF, JPG, PNG, WebP, BMP, TIFF, and plain TXT. Images &amp; text are automatically formatted to crisp PDFs.</p>
+          <p class="card-desc">Supports PDF, JPG, PNG, WebP, BMP, TIFF, and plain TXT. Images &amp; text are converted to print-ready PDFs automatically.</p>
 
           <form id="printUploadForm">
             <label class="dropzone" id="dropzone" for="fileInput">
@@ -107,6 +104,14 @@
               <div class="field">
                 <label for="printCopies">Copies</label>
                 <input type="number" id="printCopies" min="1" max="99" value="1" />
+              </div>
+              <div class="field">
+                <label for="printColorMode">Color Mode</label>
+                <select id="printColorMode">
+                  <option value="auto">Auto (Printer Default)</option>
+                  <option value="color">Color</option>
+                  <option value="monochrome">Monochrome / B&amp;W</option>
+                </select>
               </div>
               <div class="field">
                 <label for="printSides">Duplex (2-Sided)</label>
@@ -151,7 +156,7 @@
             </div>
 
             <button type="submit" class="btn btn-primary btn-lg" id="btnSubmitPrint">
-              🖨️ Send to Brother DCP-L2550DN
+              🖨️ Send to Printer
             </button>
           </form>
         </section>
@@ -196,7 +201,6 @@
 
     <!-- TAB 2: QUEUE & PRINT HISTORY -->
     <main class="tab-content" id="tab-history">
-      <!-- Live Queue Banner -->
       <section class="card queue-card hidden" id="activeQueueCard">
         <div class="card-header">
           <h2>⚡ Active Queue</h2>
@@ -248,7 +252,7 @@
         <div class="card-header wrap">
           <div>
             <h2>Remote Scan (AirScan / eSCL)</h2>
-            <p class="card-desc">Trigger a scan on the Brother DCP-L2550DN and save straight into your exposed scans folder.</p>
+            <p class="card-desc">Trigger a network scan on any Mopria / AirScan multifunction printer and save straight into your configured scans storage.</p>
           </div>
           <span id="adfBadge" class="status-pill status-unknown">ADF: Unknown</span>
         </div>
@@ -318,8 +322,21 @@
       </section>
     </main>
 
-    <!-- TAB 4: CONNECT ANDROID & TAILSCALE -->
+    <!-- TAB 4: CONNECT ANDROID, TAILSCALE & DISCOVERY -->
     <main class="tab-content" id="tab-connect">
+      <section class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>🔍 Universal LAN Printer Discovery</h2>
+            <p class="card-desc">Works with HP, Canon, Epson, Brother, Xerox, Kyocera, Ricoh, Samsung &amp; any IPP Everywhere / AirPrint / Mopria printer. Scan your network to find any printer's exact IP and URI.</p>
+          </div>
+          <button id="btnDiscoverPrinters" class="btn btn-primary btn-sm">🔎 Scan Network for Printers</button>
+        </div>
+        <div id="discoveredPrintersList" class="discovered-list">
+          <div class="muted-text">Click "Scan Network for Printers" to discover IPP / AirPrint / Mopria devices on your LAN.</div>
+        </div>
+      </section>
+
       <div class="two-col">
         <section class="card">
           <h2>📱 Android Native Printing (Local Wi-Fi)</h2>
@@ -343,7 +360,7 @@
           </div>
           <ol class="steps-list">
             <li>On Android, open <strong>Settings → Connected devices → Connection preferences → Printing → Default Print Service</strong> and ensure it is <strong>On</strong>.</li>
-            <li>From any app (Chrome, PDF, Photos, Gmail), tap <strong>Print</strong> and pick <strong id="connPrinterNameInline">Brother DCP-L2550DN (Manager)</strong>.</li>
+            <li>From any app (Chrome, PDF, Photos, Gmail), tap <strong>Print</strong> and pick <strong id="connPrinterNameInline">Network Printer (Manager)</strong>.</li>
             <li>Every print job flows through this manager, appears in Queue &amp; History, and archives automatically.</li>
           </ol>
         </section>
@@ -386,12 +403,12 @@
         </section>
 
         <section class="card">
-          <h2>📥 Brother Physical "Scan to FTP" Button Setup</h2>
+          <h2>📥 Printer "Scan to FTP" Storage</h2>
           <p class="card-desc">
-            Walk up to your Brother DCP-L2550DN, load paper, and press <strong>Scan → to FTP</strong> to push scans straight into this manager.
+            Point your printer's physical <strong>Scan → to FTP</strong> profile to either your external FTP server or this add-on's embedded receiver.
           </p>
           <div class="info-kv">
-            <span>Embedded FTP Receiver</span>
+            <span>FTP Mode &amp; Status</span>
             <strong id="connFtpStatus">—</strong>
           </div>
           <div class="info-kv">
@@ -409,15 +426,16 @@
             <span>Store Directory</span>
             <code id="connFtpDir">/</code>
           </div>
-          <p class="muted-text small-note">
-            In Brother Web Admin (<code>http://&lt;printer-ip&gt;</code> → Scan → Scan to FTP Profile), set Host Address, Port, Username, Password (from add-on config), Store Directory <code>/</code>, and enable <strong>Passive Mode</strong>.
-          </p>
         </section>
 
         <section class="card">
-          <h2>⚙️ CUPS &amp; Printer Backend</h2>
+          <h2>⚙️ CUPS &amp; Target Printer Backend</h2>
           <div class="info-kv">
-            <span>Target Brother Printer URI</span>
+            <span>Detected Printer Model</span>
+            <strong id="connDetectedModel">—</strong>
+          </div>
+          <div class="info-kv">
+            <span>Target Printer URI</span>
             <code id="connTargetUri">—</code>
           </div>
           <div class="info-kv">
@@ -479,6 +497,14 @@
         <div class="field">
           <label for="reprintCopies">Copies</label>
           <input type="number" id="reprintCopies" min="1" max="99" value="1" />
+        </div>
+        <div class="field">
+          <label for="reprintColorMode">Color Mode</label>
+          <select id="reprintColorMode">
+            <option value="auto">Auto</option>
+            <option value="color">Color</option>
+            <option value="monochrome">Monochrome / B&amp;W</option>
+          </select>
         </div>
         <div class="field">
           <label for="reprintSides">Duplex</label>
