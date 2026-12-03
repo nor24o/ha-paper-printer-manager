@@ -13,8 +13,14 @@
 
   const state = {
     status: null,
+    printers: [],
+    selectedPrinterId: (() => {
+      const saved = localStorage.getItem("ppm_selected_printer_id");
+      return saved ? parseInt(saved, 10) || null : null;
+    })(),
     jobs: [],
     scans: [],
+    discoveredPrinters: [],
     selectedScans: new Set(),
     activeTab: "print",
   };
@@ -93,25 +99,161 @@
     return resp;
   }
 
+  function selectedPrinterQuery() {
+    return state.selectedPrinterId ? `printer_id=${state.selectedPrinterId}` : "";
+  }
+
+  function selectPrinter(printerId) {
+    state.selectedPrinterId = printerId ? parseInt(printerId, 10) : null;
+    if (state.selectedPrinterId) {
+      localStorage.setItem("ppm_selected_printer_id", String(state.selectedPrinterId));
+    } else {
+      localStorage.removeItem("ppm_selected_printer_id");
+    }
+    loadStatus();
+  }
+
   // ------------------------------------------------------------------
-  // Status & Telemetry
+  // Status, Multi-Printer Switcher & Fleet Rendering
   // ------------------------------------------------------------------
   async function loadStatus() {
     try {
-      const data = await apiFetch("api/status");
+      const qs = selectedPrinterQuery();
+      let data;
+      try {
+        data = await apiFetch(`api/status${qs ? `?${qs}` : ""}`);
+      } catch (err) {
+        // If stored printer ID was deleted, fall back to default
+        if (state.selectedPrinterId) {
+          state.selectedPrinterId = null;
+          localStorage.removeItem("ppm_selected_printer_id");
+          data = await apiFetch("api/status");
+        } else {
+          throw err;
+        }
+      }
       state.status = data;
+      state.printers = data.printers || [];
+      state.selectedPrinterId = data.selected_printer_id ?? state.selectedPrinterId;
       renderStatus(data);
     } catch (err) {
       console.error("loadStatus failed:", err);
     }
   }
 
+  function syncPrinterDropdown(selectEl, printers, selectedVal, includeAll = false) {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    let html = includeAll ? `<option value="all">All Printers (${printers.length})</option>` : "";
+    html += printers
+      .map((pr) => {
+        const star = pr.is_default ? " ★" : "";
+        const dot = pr.status?.online ? "🟢" : "🔴";
+        return `<option value="${pr.id}">${dot} ${escapeHtml(pr.name)}${star}</option>`;
+      })
+      .join("");
+    selectEl.innerHTML = html;
+
+    const validValues = new Set(Array.from(selectEl.options).map((o) => o.value));
+    if (selectedVal != null && validValues.has(String(selectedVal))) {
+      selectEl.value = String(selectedVal);
+    } else if (prev && validValues.has(prev)) {
+      selectEl.value = prev;
+    } else if (state.selectedPrinterId && validValues.has(String(state.selectedPrinterId))) {
+      selectEl.value = String(state.selectedPrinterId);
+    }
+  }
+
+  function renderPrinterSwitcher(printers, activeId) {
+    const wrap = $("printerPills");
+    if (!printers.length) {
+      wrap.innerHTML = `<span class="muted-text">No printers configured</span>`;
+      return;
+    }
+    wrap.innerHTML = printers
+      .map((pr) => {
+        const st = pr.status || {};
+        let dotClass = "offline";
+        if (st.online) {
+          if (st.state === "printing") dotClass = "printing";
+          else if (st.queue_paused || st.state === "paused") dotClass = "paused";
+          else dotClass = "online";
+        }
+        const active = pr.id === activeId ? "active" : "";
+        const star = pr.is_default ? " ★" : "";
+        return `
+          <button class="printer-pill ${active}" data-select-printer="${pr.id}" title="${escapeHtml(pr.host)} • ${escapeHtml(st.make_and_model || "")}">
+            <span class="pill-dot ${dotClass}"></span>
+            <span>${escapeHtml(pr.name)}${star}</span>
+          </button>`;
+      })
+      .join("");
+  }
+
+  function renderFleetCards(printers, activeId) {
+    const grid = $("fleetGrid");
+    if (!grid) return;
+    if (!printers.length) {
+      grid.innerHTML = `<div class="empty-state">No printers added yet. Click "+ Add Printer Manually" or scan your network below.</div>`;
+      return;
+    }
+    grid.innerHTML = printers
+      .map((pr) => {
+        const st = pr.status || {};
+        const onlineSt = st.online ? (st.state || "idle") : "offline";
+        const protos = (st.protocols || []).map((t) => `<span class="proto-chip">${escapeHtml(t)}</span>`).join("");
+        const caps = `${st.supports_color ? "Color" : "Mono"}${st.supports_duplex ? " • Duplex" : ""}`;
+        const tsOrLan = pr.tailscale_android_manual_path || pr.lan_android_manual_path || "—";
+        const selectedCls = pr.id === activeId ? "selected" : "";
+        const defaultTag = pr.is_default ? `<span class="source-chip source-ha_ingress">★ Default</span>` : "";
+
+        return `
+          <div class="fleet-card ${selectedCls}">
+            <div class="row-actions" style="justify-content:space-between;">
+              <div class="job-title">${escapeHtml(pr.name)}</div>
+              <span class="status-pill status-${escapeHtml(onlineSt)}">${escapeHtml(onlineSt)}</span>
+            </div>
+            <div class="job-meta">
+              ${defaultTag}
+              <span class="cap-chip">${escapeHtml(st.make_and_model || "Detecting…")}</span>
+              <span class="cap-chip">${escapeHtml(caps)}</span>
+              ${protos}
+            </div>
+            <div class="muted-text" style="font-size:0.8rem;">
+              Host: <code>${escapeHtml(pr.host)}</code> • Queue: <code>${escapeHtml(pr.queue_name)}</code>
+            </div>
+            <div class="copy-field">
+              <code style="font-size:0.76rem;">${escapeHtml(tsOrLan)}</code>
+              <button class="btn btn-ghost btn-xs" data-copy-raw="${escapeHtml(tsOrLan)}">Copy Android Path</button>
+            </div>
+            <div class="row-actions" style="margin-top:4px;">
+              <button class="btn btn-secondary btn-xs" data-fleet-action="select" data-id="${pr.id}">View</button>
+              ${!pr.is_default ? `<button class="btn btn-ghost btn-xs" data-fleet-action="default" data-id="${pr.id}">★ Default</button>` : ""}
+              <button class="btn btn-ghost btn-xs" data-fleet-action="edit" data-id="${pr.id}">✏️ Edit</button>
+              <button class="btn btn-ghost btn-xs" data-fleet-action="resync" data-id="${pr.id}" title="Re-sync CUPS IPP Everywhere">🔄</button>
+              ${printers.length > 1 ? `<button class="btn btn-danger btn-xs" data-fleet-action="delete" data-id="${pr.id}" title="Remove printer">🗑</button>` : ""}
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+
   function renderStatus(data) {
     const p = data.printer || {};
     const s = data.stats || {};
+    const g = data.global_stats || s;
     const conn = data.connection || {};
     const scanner = data.scanner || {};
     const scansSum = data.scans_summary || {};
+    const printers = data.printers || [];
+
+    renderPrinterSwitcher(printers, data.selected_printer_id);
+    renderFleetCards(printers, data.selected_printer_id);
+
+    syncPrinterDropdown($("printPrinterSelect"), printers, data.selected_printer_id, false);
+    syncPrinterDropdown($("scanPrinterSelect"), printers, data.selected_printer_id, false);
+    syncPrinterDropdown($("reprintPrinterSelect"), printers, data.selected_printer_id, false);
+    syncPrinterDropdown($("historyPrinterFilter"), printers, $("historyPrinterFilter").value || "all", true);
 
     const displayName = conn.printer_name || "Paper Printer Manager";
     $("headerPrinterName").textContent = displayName;
@@ -119,7 +261,9 @@
 
     const submitBtn = $("btnSubmitPrint");
     if (submitBtn && !submitBtn.disabled) {
-      submitBtn.textContent = `🖨️ Send to ${displayName}`;
+      const targetName =
+        printers.find((x) => String(x.id) === $("printPrinterSelect")?.value)?.name || displayName;
+      submitBtn.textContent = `🖨️ Send to ${targetName}`;
     }
 
     const badge = $("printerStatusBadge");
@@ -142,10 +286,16 @@
     capsChip.textContent = caps.join(" • ");
     capsChip.classList.remove("hidden");
 
+    const activeProtos = [...(p.protocols || [])];
+    if (scanner.online && !activeProtos.includes("AirScan")) activeProtos.push("AirScan");
+    $("printerProtocolsWrap").innerHTML = activeProtos
+      .map((pr) => `<span class="proto-chip">${escapeHtml(pr)}</span>`)
+      .join("");
+
     const lcd = p.lcd_display || p.state_message || (p.state_reasons || []).join(", ");
     $("printerLcdText").textContent = lcd ? `• ${lcd}` : "";
 
-    // Queue toggles
+    // Queue toggles (for selected printer)
     const pauseBtn = $("btnTogglePause");
     if (p.queue_paused) {
       pauseBtn.textContent = "▶ Resume Queue";
@@ -206,15 +356,18 @@
     }
 
     const storage = scansSum.storage || { mode: "local", connected: true };
-    const scansSub = storage.mode === "remote_ftp"
-      ? (storage.connected ? "Remote FTP Connected" : "Remote FTP Error")
-      : `Scanner: ${scanner.online ? scanner.state : "Offline"}`;
+    const scansSub =
+      storage.mode === "remote_ftp"
+        ? storage.connected
+          ? "Remote FTP Connected"
+          : "Remote FTP Error"
+        : `Scanner: ${scanner.online ? scanner.state : "Offline"}`;
 
     supplyCards.push(`
       <div class="metric-card">
         <div class="metric-label">Active Queue</div>
         <div class="metric-value">${s.active_jobs ?? 0}</div>
-        <div class="metric-sub">${s.held_jobs ?? 0} held for approval</div>
+        <div class="metric-sub">${s.held_jobs ?? 0} held • Fleet: ${g.active_jobs ?? 0}</div>
       </div>
       <div class="metric-card">
         <div class="metric-label">Pages Printed</div>
@@ -230,8 +383,8 @@
     $("metricsGrid").innerHTML = supplyCards.join("");
 
     const qBadge = $("tabQueueBadge");
-    if ((s.active_jobs ?? 0) > 0) {
-      qBadge.textContent = s.active_jobs;
+    if ((g.active_jobs ?? 0) > 0) {
+      qBadge.textContent = g.active_jobs;
       qBadge.classList.remove("hidden");
     } else {
       qBadge.classList.add("hidden");
@@ -263,8 +416,10 @@
       storageBadge.title = scansSum.scans_dir || "";
     }
 
-    // Connect panel
-    $("connMdnsStatus").textContent = conn.mdns_enabled ? `Active (${conn.mdns_backend})` : "Disabled";
+    // Connect panel (for currently selected printer)
+    $("connMdnsStatus").textContent = conn.mdns_enabled
+      ? `Active (${conn.mdns_backend} • ${printers.length} printer${printers.length === 1 ? "" : "s"})`
+      : "Disabled";
     $("connPrinterName").textContent = displayName;
     $("connPrinterNameInline").textContent = displayName;
     $("connDetectedModel").textContent = p.make_and_model || "Not detected yet";
@@ -281,7 +436,8 @@
       const q = conn.queue_name || "paper_printer";
       const cp = conn.cups_port || 631;
       const wp = conn.web_port || 8099;
-      $("connTailscaleAndroid").textContent = cp === 631 ? `<tailscale-ip>/printers/${q}` : `<tailscale-ip>:${cp}/printers/${q}`;
+      $("connTailscaleAndroid").textContent =
+        cp === 631 ? `<tailscale-ip>/printers/${q}` : `<tailscale-ip>:${cp}/printers/${q}`;
       $("connTailscaleWeb").textContent = `http://<tailscale-ip>:${wp}/`;
       $("connTailscaleIpp").textContent = `ipp://<tailscale-ip>:${cp}/printers/${q}`;
     }
@@ -295,7 +451,11 @@
       $("connFtpPortUser").textContent = `Port ${ftp.port || 21} • User: ${ftp.username || "anonymous"}${ftp.tls ? " • FTPS" : ""}`;
       $("connFtpDir").textContent = ftp.scans_dir || "/";
     } else {
-      $("connFtpStatus").textContent = ftp.running ? "Embedded Receiver Listening" : (ftp.enabled ? `Error: ${ftp.error || "stopped"}` : "Disabled");
+      $("connFtpStatus").textContent = ftp.running
+        ? "Embedded Receiver Listening"
+        : ftp.enabled
+        ? `Error: ${ftp.error || "stopped"}`
+        : "Disabled";
       $("connFtpHost").textContent = ftp.host || conn.lan_ip || "—";
       $("connFtpPortUser").textContent = `Port ${ftp.port || 2121} • User: ${ftp.username || "scanner"}`;
       $("connFtpDir").textContent = "/";
@@ -308,19 +468,24 @@
   // Queue & History
   // ------------------------------------------------------------------
   async function loadJobs() {
+    const printerFilter = $("historyPrinterFilter").value;
     const status = $("historyStatusFilter").value;
     const source = $("historySourceFilter").value;
     const search = $("historySearch").value.trim();
 
     const params = new URLSearchParams({ limit: "150" });
+    if (printerFilter && printerFilter !== "all") params.set("printer_id", printerFilter);
     if (status && status !== "all") params.set("status", status);
     if (source && source !== "all") params.set("source", source);
     if (search) params.set("search", search);
 
+    const activeParams = new URLSearchParams({ active_only: "true", limit: "50" });
+    if (printerFilter && printerFilter !== "all") activeParams.set("printer_id", printerFilter);
+
     try {
       const [allData, activeData] = await Promise.all([
         apiFetch(`api/jobs?${params.toString()}`),
-        apiFetch("api/jobs?active_only=true&limit=50"),
+        apiFetch(`api/jobs?${activeParams.toString()}`),
       ]);
       state.jobs = allData.jobs || [];
       renderActiveQueue(activeData.jobs || []);
@@ -332,11 +497,16 @@
 
   function renderJobCard(job, isQueueCard = false) {
     const srcLabel = SOURCE_LABELS[job.source] || job.source;
+    const printerBadge = job.printer_name
+      ? `<span class="printer-chip">🖨️ ${escapeHtml(job.printer_name)}</span>`
+      : "";
     const duplexTxt = job.sides && job.sides !== "one-sided" ? `• ${job.sides.replace("two-sided-", "Duplex ")}` : "";
     const pagesTxt = job.pages ? `• ${job.pages} pg` : "";
     const sizeTxt = job.file_size ? `• ${fmtBytes(job.file_size)}` : "";
     const hostTxt = job.origin_host ? `• ${escapeHtml(job.origin_host)}` : "";
-    const msgTxt = job.status_message ? `<div class="muted-text" style="font-size:0.76rem;margin-top:3px;">${escapeHtml(job.status_message)}</div>` : "";
+    const msgTxt = job.status_message
+      ? `<div class="muted-text" style="font-size:0.76rem;margin-top:3px;">${escapeHtml(job.status_message)}</div>`
+      : "";
 
     let actions = "";
     if (job.status === "held") {
@@ -367,6 +537,7 @@
           <div class="job-title">#${job.id} — ${escapeHtml(job.title)}</div>
           <div class="job-meta">
             <span class="status-pill status-${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
+            ${printerBadge}
             <span class="source-chip source-${escapeHtml(job.source)}">${escapeHtml(srcLabel)}</span>
             <span>${job.copies}× ${duplexTxt} ${pagesTxt} ${sizeTxt} ${hostTxt}</span>
             <span>• ${fmtTime(job.created_at)}</span>
@@ -407,6 +578,7 @@
     const params = new URLSearchParams({ sort });
     if (search) params.set("search", search);
     if (forceRefresh) params.set("refresh", "true");
+    if (state.selectedPrinterId) params.set("printer_id", String(state.selectedPrinterId));
     try {
       const data = await apiFetch(`api/scans?${params.toString()}`);
       state.scans = data.scans || [];
@@ -432,10 +604,11 @@
   function renderScans(scans, storage = null) {
     const grid = $("scansGrid");
     if (!scans.length) {
-      const errBanner = storage?.mode === "remote_ftp" && storage?.error
-        ? `<div style="margin-top:8px;color:#fca5a5;">FTP Error: ${escapeHtml(storage.error)}</div>`
-        : "";
-      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No scans found in the configured scans folder yet. Trigger a scan above or press Scan → FTP on your Brother DCP-L2550DN.${errBanner}</div>`;
+      const errBanner =
+        storage?.mode === "remote_ftp" && storage?.error
+          ? `<div style="margin-top:8px;color:#fca5a5;">FTP Error: ${escapeHtml(storage.error)}</div>`
+          : "";
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No scans found in the configured scans storage yet. Trigger a scan above or press Scan → FTP on your printer.${errBanner}</div>`;
       updateZipButton();
       return;
     }
@@ -504,7 +677,7 @@
   }
 
   // ------------------------------------------------------------------
-  // Modals (Preview & Reprint)
+  // Modals (Preview, Reprint, Add/Edit Printer)
   // ------------------------------------------------------------------
   function openPreview(title, url, downloadUrl, mimeType) {
     $("previewTitle").textContent = title;
@@ -526,7 +699,32 @@
     $("reprintCopies").value = defaults.copies || 1;
     $("reprintSides").value = defaults.sides || "one-sided";
     $("reprintMedia").value = defaults.media || "iso_a4_210x297mm";
+    $("reprintColorMode").value = "auto";
+    if (defaults.printer_id) {
+      $("reprintPrinterSelect").value = String(defaults.printer_id);
+    } else if (state.selectedPrinterId) {
+      $("reprintPrinterSelect").value = String(state.selectedPrinterId);
+    }
     $("reprintModal").classList.remove("hidden");
+  }
+
+  function openPrinterModal(prefill = null, isEdit = false) {
+    $("printerModalTitle").textContent = isEdit ? `Edit Printer: ${prefill.name}` : "Add Network Printer";
+    $("pfId").value = isEdit && prefill?.id ? String(prefill.id) : "";
+    $("pfName").value = prefill?.name || "";
+    $("pfHost").value = prefill?.host || "";
+    $("pfQueue").value = prefill?.queue_name || "";
+    $("pfLocation").value = prefill?.location || "Home Office";
+    $("pfUri").value = prefill?.uri || "";
+    $("pfColor").value = prefill?.color_mode || (prefill?.color === true ? "color" : prefill?.color === false ? "mono" : "auto");
+    $("pfDuplex").value = prefill?.duplex_mode || (prefill?.duplex === true ? "duplex" : "auto");
+    $("pfSnmpComm").value = prefill?.snmp_community || "public";
+    $("pfEsclPort").value = prefill?.escl_port || 80;
+    $("pfSnmpEnabled").checked = prefill?.snmp_enabled ?? true;
+    $("pfEsclEnabled").checked = prefill?.escl_enabled ?? (prefill?.escl_scanner ?? true);
+    $("pfHold").checked = Boolean(prefill?.hold_new_jobs);
+    $("pfDefault").checked = Boolean(prefill?.is_default);
+    $("printerModal").classList.remove("hidden");
   }
 
   function closeModal(id) {
@@ -556,6 +754,127 @@
       el.addEventListener("click", () => closeModal(el.dataset.closeModal));
     });
 
+    // Printer switcher pills
+    $("printerPills").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-select-printer]");
+      if (!btn) return;
+      selectPrinter(btn.dataset.selectPrinter);
+    });
+
+    $("btnQuickAddPrinter").addEventListener("click", () => openPrinterModal(null, false));
+    $("btnAddPrinterModal").addEventListener("click", () => openPrinterModal(null, false));
+
+    $("printPrinterSelect").addEventListener("change", () => {
+      const pr = state.printers.find((x) => String(x.id) === $("printPrinterSelect").value);
+      if (pr && !$("btnSubmitPrint").disabled) {
+        $("btnSubmitPrint").textContent = `🖨️ Send to ${pr.name}`;
+      }
+    });
+
+    // Managed Printers Fleet actions
+    $("fleetGrid").addEventListener("click", async (e) => {
+      const copyBtn = e.target.closest("[data-copy-raw]");
+      if (copyBtn) {
+        try {
+          await navigator.clipboard.writeText(copyBtn.dataset.copyRaw);
+          showToast("Copied Android path!");
+        } catch {
+          showToast("Copy failed", "err");
+        }
+        return;
+      }
+
+      const btn = e.target.closest("[data-fleet-action]");
+      if (!btn) return;
+      const action = btn.dataset.fleetAction;
+      const pid = parseInt(btn.dataset.id, 10);
+      const pr = state.printers.find((x) => x.id === pid);
+
+      try {
+        if (action === "select") {
+          selectPrinter(pid);
+          showToast(`Selected ${pr?.name || "printer"}`);
+          return;
+        }
+        if (action === "edit" && pr) {
+          openPrinterModal(pr, true);
+          return;
+        }
+        if (action === "default") {
+          await apiFetch(`api/printers/${pid}/default`, { method: "POST" });
+          showToast(`${pr?.name || "Printer"} set as default`);
+          await loadStatus();
+          return;
+        }
+        if (action === "resync") {
+          const res = await apiFetch(`api/printers/${pid}/resync`, { method: "POST" });
+          showToast(res.message || "CUPS queue resynced");
+          await loadStatus();
+          return;
+        }
+        if (action === "delete") {
+          if (!confirm(`Remove '${pr?.name}' from managed printers? (Print history will be preserved.)`)) return;
+          await apiFetch(`api/printers/${pid}`, { method: "DELETE" });
+          if (state.selectedPrinterId === pid) state.selectedPrinterId = null;
+          showToast(`Removed ${pr?.name}`);
+          await loadStatus();
+        }
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // Add / Edit Printer form submit
+    $("printerForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const editId = $("pfId").value.trim();
+      const payload = {
+        name: $("pfName").value.trim(),
+        host: $("pfHost").value.trim(),
+        queue_name: $("pfQueue").value.trim(),
+        location: $("pfLocation").value.trim() || "Home Office",
+        uri: $("pfUri").value.trim(),
+        color_mode: $("pfColor").value,
+        duplex_mode: $("pfDuplex").value,
+        snmp_enabled: $("pfSnmpEnabled").checked,
+        snmp_community: $("pfSnmpComm").value.trim() || "public",
+        escl_enabled: $("pfEsclEnabled").checked,
+        escl_port: parseInt($("pfEsclPort").value, 10) || 80,
+        hold_new_jobs: $("pfHold").checked,
+        is_default: $("pfDefault").checked,
+      };
+      const btn = $("btnSavePrinter");
+      btn.disabled = true;
+      btn.textContent = "Saving…";
+      try {
+        let res;
+        if (editId) {
+          if (!payload.queue_name) delete payload.queue_name;
+          res = await apiFetch(`api/printers/${editId}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          showToast(`Updated ${res.printer.name}`);
+        } else {
+          res = await apiFetch("api/printers", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          state.selectedPrinterId = res.printer.id;
+          showToast(`Added ${res.printer.name} (CUPS + mDNS live!)`);
+        }
+        closeModal("printerModal");
+        await loadStatus();
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "💾 Save Printer";
+      }
+    });
+
     // Copy buttons
     document.querySelectorAll("[data-copy]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -574,7 +893,7 @@
       try {
         await apiFetch("api/refresh", { method: "POST" });
         await Promise.all([loadStatus(), loadJobs(), loadScans()]);
-        showToast("Printer status refreshed");
+        showToast("All printers refreshed");
       } catch (err) {
         showToast(err.message, "err");
       }
@@ -582,8 +901,11 @@
 
     $("btnTogglePause").addEventListener("click", async () => {
       const currentlyPaused = !!state.status?.printer?.queue_paused;
+      const qs = selectedPrinterQuery();
       try {
-        await apiFetch(currentlyPaused ? "api/queue/resume" : "api/queue/pause", { method: "POST" });
+        await apiFetch(`${currentlyPaused ? "api/queue/resume" : "api/queue/pause"}${qs ? `?${qs}` : ""}`, {
+          method: "POST",
+        });
         await loadStatus();
         showToast(currentlyPaused ? "Print queue resumed" : "Print queue paused");
       } catch (err) {
@@ -597,18 +919,19 @@
         await apiFetch("api/queue/hold-mode", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled: !currentlyHeld }),
+          body: JSON.stringify({ enabled: !currentlyHeld, printer_id: state.selectedPrinterId }),
         });
         await loadStatus();
-        showToast(!currentlyHeld ? "Incoming jobs will now hold for approval" : "Incoming jobs will print automatically");
+        showToast(!currentlyHeld ? "Incoming jobs will hold for approval" : "Incoming jobs will print automatically");
       } catch (err) {
         showToast(err.message, "err");
       }
     });
 
     $("btnResyncCups").addEventListener("click", async () => {
+      const qs = selectedPrinterQuery();
       try {
-        const res = await apiFetch("api/cups/resync", { method: "POST" });
+        const res = await apiFetch(`api/cups/resync${qs ? `?${qs}` : ""}`, { method: "POST" });
         await loadStatus();
         showToast(res.message || "CUPS queue synchronized");
       } catch (err) {
@@ -662,6 +985,8 @@
       try {
         const fd = new FormData();
         fd.append("file", file);
+        const pid = $("printPrinterSelect").value;
+        if (pid) fd.append("printer_id", pid);
         fd.append("title", $("printTitle").value.trim());
         fd.append("copies", $("printCopies").value);
         fd.append("color_mode", $("printColorMode").value);
@@ -673,7 +998,7 @@
         if ($("printHoldJob").checked) fd.append("hold", "true");
 
         const res = await apiFetch("api/print", { method: "POST", body: fd });
-        showToast(`Queued job #${res.job.id}: ${res.job.title}`);
+        showToast(`Queued job #${res.job.id} on ${res.job.printer_name || "printer"}`);
         fileInput.value = "";
         $("printTitle").value = "";
         updateFileLabel(null);
@@ -682,8 +1007,8 @@
         showToast(err.message, "err");
       } finally {
         btn.disabled = false;
-        const name = state.status?.connection?.printer_name || "Printer";
-        btn.textContent = `🖨️ Send to ${name}`;
+        const pr = state.printers.find((x) => String(x.id) === $("printPrinterSelect").value);
+        btn.textContent = `🖨️ Send to ${pr?.name || "Printer"}`;
       }
     });
 
@@ -692,6 +1017,7 @@
       e.preventDefault();
       const text = $("textBody").value.trim();
       if (!text) return showToast("Enter some text to print", "err");
+      const pid = parseInt($("printPrinterSelect").value, 10) || state.selectedPrinterId;
       try {
         const res = await apiFetch("api/print/text", {
           method: "POST",
@@ -699,6 +1025,7 @@
           body: JSON.stringify({
             title: $("textTitle").value.trim() || "Quick Note",
             text,
+            printer_id: pid,
             copies: parseInt($("textCopies").value, 10) || 1,
           }),
         });
@@ -715,11 +1042,12 @@
       e.preventDefault();
       const url = $("urlInput").value.trim();
       if (!url) return;
+      const pid = parseInt($("printPrinterSelect").value, 10) || state.selectedPrinterId;
       try {
         const res = await apiFetch("api/print/url", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url, title: $("urlTitle").value.trim() || null }),
+          body: JSON.stringify({ url, title: $("urlTitle").value.trim() || null, printer_id: pid }),
         });
         showToast(`Queued URL print #${res.job.id}`);
         $("urlInput").value = "";
@@ -731,11 +1059,12 @@
     });
 
     // History filters
+    $("historyPrinterFilter").addEventListener("change", loadJobs);
     $("historySearch").addEventListener("input", loadJobs);
     $("historyStatusFilter").addEventListener("change", loadJobs);
     $("historySourceFilter").addEventListener("change", loadJobs);
 
-    // Delegated job actions (queue + history)
+    // Delegated job actions
     ["activeQueueList", "historyList"].forEach((listId) => {
       $(listId).addEventListener("click", async (e) => {
         const btn = e.target.closest("[data-job-action]");
@@ -778,7 +1107,9 @@
       e.preventDefault();
       const type = $("reprintTargetType").value;
       const target = $("reprintTargetId").value;
+      const targetPrinterId = parseInt($("reprintPrinterSelect").value, 10) || state.selectedPrinterId;
       const payload = {
+        printer_id: targetPrinterId,
         copies: parseInt($("reprintCopies").value, 10) || 1,
         color_mode: $("reprintColorMode").value,
         sides: $("reprintSides").value,
@@ -791,14 +1122,14 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           });
-          showToast(`Reprint queued (#${res.job.id})`);
+          showToast(`Reprint queued (#${res.job.id} on ${res.job.printer_name || "printer"})`);
         } else {
           const res = await apiFetch("api/scans/print", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ rel_path: target, ...payload }),
           });
-          showToast(`Scan sent to printer (#${res.job.id})`);
+          showToast(`Scan sent to ${res.job.printer_name || "printer"} (#${res.job.id})`);
         }
         closeModal("reprintModal");
         await Promise.all([loadStatus(), loadJobs()]);
@@ -813,11 +1144,13 @@
       const btn = $("btnTriggerScan");
       btn.disabled = true;
       btn.textContent = "Scanning…";
+      const pid = parseInt($("scanPrinterSelect").value, 10) || state.selectedPrinterId;
       try {
         const res = await apiFetch("api/scans/trigger", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            printer_id: pid,
             source: $("scanSource").value,
             color_mode: $("scanColor").value,
             dpi: parseInt($("scanDpi").value, 10),
@@ -826,7 +1159,7 @@
           }),
         });
         showToast(`Scan saved: ${res.scan.primary_file} (${res.scan.pages} pg)`);
-        await Promise.all([loadStatus(), loadScans()]);
+        await Promise.all([loadStatus(), loadScans(true)]);
       } catch (err) {
         showToast(err.message, "err");
       } finally {
@@ -885,7 +1218,7 @@
             body: JSON.stringify({ rel_path: rp, new_name: nextName.trim() }),
           });
           showToast("Scan renamed");
-          await loadScans();
+          await loadScans(true);
           return;
         }
         if (action === "delete") {
@@ -893,7 +1226,7 @@
           await apiFetch(`api/scans/file/${enc}`, { method: "DELETE" });
           state.selectedScans.delete(rp);
           showToast("Scan deleted");
-          await Promise.all([loadStatus(), loadScans()]);
+          await Promise.all([loadStatus(), loadScans(true)]);
         }
       } catch (err) {
         showToast(err.message, "err");
@@ -923,6 +1256,7 @@
       }
     });
 
+    // LAN Printer Discovery + 1-click Add to Manager
     $("btnDiscoverPrinters").addEventListener("click", async () => {
       const btn = $("btnDiscoverPrinters");
       const listEl = $("discoveredPrintersList");
@@ -932,12 +1266,13 @@
       try {
         const res = await apiFetch("api/discover?timeout=3");
         const printers = res.printers || [];
+        state.discoveredPrinters = printers;
         if (!printers.length) {
-          listEl.innerHTML = `<div class="empty-state">No other IPP/AirPrint printers responded to mDNS right now. You can still configure any printer manually by IP address in the add-on Configuration tab.</div>`;
+          listEl.innerHTML = `<div class="empty-state">No other IPP/AirPrint printers responded to mDNS right now. Click "+ Add Printer Manually" above to add any printer by IP address.</div>`;
         } else {
           listEl.innerHTML = printers
             .map(
-              (pr) => `
+              (pr, idx) => `
               <div class="discovered-item">
                 <div>
                   <div class="job-title">${escapeHtml(pr.name)}</div>
@@ -950,8 +1285,8 @@
                   <div style="margin-top:6px;"><code>${escapeHtml(pr.uri)}</code></div>
                 </div>
                 <div class="row-actions">
-                  <button class="btn btn-secondary btn-xs" data-copy-raw="${escapeHtml(pr.host)}">Copy IP (${escapeHtml(pr.host)})</button>
-                  <button class="btn btn-ghost btn-xs" data-copy-raw="${escapeHtml(pr.uri)}">Copy URI</button>
+                  <button class="btn btn-primary btn-xs" data-discover-add="${idx}">+ Add to Manager</button>
+                  <button class="btn btn-ghost btn-xs" data-copy-raw="${escapeHtml(pr.host)}">Copy IP</button>
                 </div>
               </div>`
             )
@@ -966,11 +1301,30 @@
     });
 
     $("discoveredPrintersList").addEventListener("click", async (e) => {
-      const btn = e.target.closest("[data-copy-raw]");
-      if (!btn) return;
+      const addBtn = e.target.closest("[data-discover-add]");
+      if (addBtn) {
+        const pr = state.discoveredPrinters[parseInt(addBtn.dataset.discoverAdd, 10)];
+        if (pr) {
+          openPrinterModal(
+            {
+              name: `${pr.name} (Manager)`,
+              host: pr.host,
+              uri: pr.uri,
+              location: pr.note || "Home Office",
+              color: pr.color,
+              duplex: pr.duplex,
+              escl_scanner: pr.escl_scanner,
+            },
+            false
+          );
+        }
+        return;
+      }
+      const copyBtn = e.target.closest("[data-copy-raw]");
+      if (!copyBtn) return;
       try {
-        await navigator.clipboard.writeText(btn.dataset.copyRaw);
-        showToast(`Copied: ${btn.dataset.copyRaw}`);
+        await navigator.clipboard.writeText(copyBtn.dataset.copyRaw);
+        showToast(`Copied: ${copyBtn.dataset.copyRaw}`);
       } catch {
         showToast("Copy failed", "err");
       }
@@ -988,7 +1342,7 @@
     setInterval(() => {
       loadStatus();
       if (state.activeTab === "history") loadJobs();
-      if (state.activeTab === "scans") loadScans();
+      if (state.activeTab === "scans") loadScans(false);
     }, 6000);
   }
 

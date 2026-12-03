@@ -38,11 +38,10 @@ class ScanFlatbedButton(CoordinatorEntity[PaperPrinterCoordinator], ButtonEntity
         self._attr_device_info = coordinator.device_info
 
     async def async_press(self) -> None:
-        await self.coordinator.api.async_post(
-            "/api/scans/trigger",
-            {"source": "Platen", "dpi": 300, "color_mode": "RGB24", "document_format": "application/pdf"},
-            timeout=120,
-        )
+        payload = {"source": "Platen", "dpi": 300, "color_mode": "RGB24", "document_format": "application/pdf"}
+        if self.coordinator.printer_id is not None:
+            payload["printer_id"] = self.coordinator.printer_id
+        await self.coordinator.api.async_post("/api/scans/trigger", payload, timeout=120)
         await self.coordinator.async_request_refresh()
 
 
@@ -57,11 +56,10 @@ class ScanAdfButton(CoordinatorEntity[PaperPrinterCoordinator], ButtonEntity):
         self._attr_device_info = coordinator.device_info
 
     async def async_press(self) -> None:
-        await self.coordinator.api.async_post(
-            "/api/scans/trigger",
-            {"source": "Feeder", "dpi": 300, "color_mode": "RGB24", "document_format": "application/pdf"},
-            timeout=120,
-        )
+        payload = {"source": "Feeder", "dpi": 300, "color_mode": "RGB24", "document_format": "application/pdf"}
+        if self.coordinator.printer_id is not None:
+            payload["printer_id"] = self.coordinator.printer_id
+        await self.coordinator.api.async_post("/api/scans/trigger", payload, timeout=120)
         await self.coordinator.async_request_refresh()
 
 
@@ -76,5 +74,6 @@ class RefreshPrinterButton(CoordinatorEntity[PaperPrinterCoordinator], ButtonEnt
         self._attr_device_info = coordinator.device_info
 
     async def async_press(self) -> None:
-        await self.coordinator.api.async_post("/api/refresh")
+        qs = f"?printer_id={self.coordinator.printer_id}" if self.coordinator.printer_id is not None else ""
+        await self.coordinator.api.async_post(f"/api/refresh{qs}")
         await self.coordinator.async_request_refresh()

@@ -40,14 +40,26 @@ class PaperPrinterApiClient:
             resp.raise_for_status()
             return await resp.json()
 
-    async def async_get_ha_state(self) -> dict[str, Any]:
+    async def async_get_ha_state(self, printer_id: int | None = None) -> dict[str, Any]:
+        params = {"printer_id": str(printer_id)} if printer_id is not None else None
         async with self.session.get(
             f"{self.base_url}/api/ha/state",
+            params=params,
             headers=self._headers(),
             timeout=aiohttp.ClientTimeout(total=10),
         ) as resp:
             resp.raise_for_status()
             return await resp.json()
+
+    async def async_get_printers(self) -> list[dict[str, Any]]:
+        async with self.session.get(
+            f"{self.base_url}/api/printers",
+            headers=self._headers(),
+            timeout=aiohttp.ClientTimeout(total=8),
+        ) as resp:
+            resp.raise_for_status()
+            payload = await resp.json()
+            return payload.get("printers", [])
 
     async def async_post(self, path: str, json_data: dict[str, Any] | None = None, timeout: int = 30) -> dict[str, Any]:
         async with self.session.post(
@@ -65,6 +77,7 @@ class PaperPrinterApiClient:
         filename: str,
         file_bytes: bytes,
         title: str = "",
+        printer_id: int | None = None,
         copies: int = 1,
         sides: str = "one-sided",
         media: str = "iso_a4_210x297mm",
@@ -77,6 +90,8 @@ class PaperPrinterApiClient:
         form.add_field("sides", sides)
         form.add_field("media", media)
         form.add_field("source", "home_assistant")
+        if printer_id is not None:
+            form.add_field("printer_id", str(printer_id))
         if hold is not None:
             form.add_field("hold", "true" if hold else "false")
 
@@ -101,8 +116,10 @@ class PaperPrinterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         base_url: str,
         api_token: str,
         scan_interval: int,
+        printer_id: int | None = None,
     ) -> None:
         self.entry_id = entry_id
+        self.printer_id = printer_id
         self.api = PaperPrinterApiClient(async_get_clientsession(hass), base_url, api_token)
         super().__init__(
             hass,
@@ -127,6 +144,6 @@ class PaperPrinterCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            return await self.api.async_get_ha_state()
+            return await self.api.async_get_ha_state(printer_id=self.printer_id)
         except Exception as exc:
             raise UpdateFailed(f"Error communicating with Paper Printer Manager at {self.api.base_url}: {exc}") from exc

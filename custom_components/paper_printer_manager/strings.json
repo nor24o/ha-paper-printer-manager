@@ -9,6 +9,13 @@
           "api_token": "API Token (optional)",
           "scan_interval": "Poll Interval (seconds)"
         }
+      },
+      "select_printer": {
+        "title": "Select Managed Printer",
+        "description": "Multiple printers are managed by this instance. Choose which printer to add as a Home Assistant device.",
+        "data": {
+          "printer_id": "Printer"
+        }
       }
     },
     "error": {

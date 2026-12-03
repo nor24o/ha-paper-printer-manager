@@ -43,11 +43,13 @@ class QueuePausedSwitch(CoordinatorEntity[PaperPrinterCoordinator], SwitchEntity
         return bool((self.coordinator.data or {}).get("queue_paused"))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.coordinator.api.async_post("/api/queue/pause")
+        qs = f"?printer_id={self.coordinator.printer_id}" if self.coordinator.printer_id is not None else ""
+        await self.coordinator.api.async_post(f"/api/queue/pause{qs}")
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.coordinator.api.async_post("/api/queue/resume")
+        qs = f"?printer_id={self.coordinator.printer_id}" if self.coordinator.printer_id is not None else ""
+        await self.coordinator.api.async_post(f"/api/queue/resume{qs}")
         await self.coordinator.async_request_refresh()
 
 
@@ -66,9 +68,15 @@ class HoldNewJobsSwitch(CoordinatorEntity[PaperPrinterCoordinator], SwitchEntity
         return bool((self.coordinator.data or {}).get("hold_new_jobs"))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.coordinator.api.async_post("/api/queue/hold-mode", {"enabled": True})
+        payload: dict[str, Any] = {"enabled": True}
+        if self.coordinator.printer_id is not None:
+            payload["printer_id"] = self.coordinator.printer_id
+        await self.coordinator.api.async_post("/api/queue/hold-mode", payload)
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.coordinator.api.async_post("/api/queue/hold-mode", {"enabled": False})
+        payload: dict[str, Any] = {"enabled": False}
+        if self.coordinator.printer_id is not None:
+            payload["printer_id"] = self.coordinator.printer_id
+        await self.coordinator.api.async_post("/api/queue/hold-mode", payload)
         await self.coordinator.async_request_refresh()

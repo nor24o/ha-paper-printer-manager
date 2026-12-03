@@ -1,4 +1,4 @@
-"""FastAPI server, REST API, SPA static host, background loops, and dual Ingress/Tailscale runner."""
+"""FastAPI server, multi-printer REST API, SPA static host, background loops, and dual Ingress/Tailscale runner."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from typing import Any
 
 import httpx
 import uvicorn
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -22,7 +22,8 @@ from .database import Database
 from .escl_scanner import EsclScannerClient
 from .ftp_receiver import FtpScanReceiver
 from .ha_notifier import HomeAssistantNotifier
-from .mdns_manager import ZeroconfFallbackBroadcaster, discover_network_printers
+from .mdns_manager import discover_network_printers
+from .printer_fleet import ManagedPrinter, PrinterFleetManager
 from .remote_ftp_scans import RemoteFtpScansManager
 from .scans_manager import ScansManager
 
@@ -36,11 +37,47 @@ STATIC_DIR = Path(__file__).parent / "static"
 # ----------------------------------------------------------------------
 class HoldModeRequest(BaseModel):
     enabled: bool
+    printer_id: int | None = None
+
+
+class PrinterCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    host: str = Field(..., min_length=1, max_length=255)
+    queue_name: str = ""
+    uri: str = ""
+    location: str = "Home Office"
+    color_mode: str = "auto"
+    duplex_mode: str = "auto"
+    snmp_enabled: bool = True
+    snmp_community: str = "public"
+    escl_enabled: bool = True
+    escl_scheme: str = "http"
+    escl_port: int = Field(default=80, ge=1, le=65535)
+    hold_new_jobs: bool = False
+    is_default: bool = False
+
+
+class PrinterUpdateRequest(BaseModel):
+    name: str | None = None
+    host: str | None = None
+    queue_name: str | None = None
+    uri: str | None = None
+    location: str | None = None
+    color_mode: str | None = None
+    duplex_mode: str | None = None
+    snmp_enabled: bool | None = None
+    snmp_community: str | None = None
+    escl_enabled: bool | None = None
+    escl_scheme: str | None = None
+    escl_port: int | None = Field(default=None, ge=1, le=65535)
+    hold_new_jobs: bool | None = None
+    is_default: bool | None = None
 
 
 class TextPrintRequest(BaseModel):
     text: str = Field(..., min_length=1)
     title: str = "Quick Note"
+    printer_id: int | None = None
     copies: int = Field(default=1, ge=1, le=99)
     sides: str = "one-sided"
     media: str = "iso_a4_210x297mm"
@@ -52,6 +89,7 @@ class TextPrintRequest(BaseModel):
 class UrlPrintRequest(BaseModel):
     url: str = Field(..., min_length=8)
     title: str | None = None
+    printer_id: int | None = None
     copies: int = Field(default=1, ge=1, le=99)
     sides: str = "one-sided"
     media: str = "iso_a4_210x297mm"
@@ -61,6 +99,7 @@ class UrlPrintRequest(BaseModel):
 
 
 class ReprintRequest(BaseModel):
+    printer_id: int | None = None
     copies: int | None = Field(default=None, ge=1, le=99)
     sides: str | None = None
     media: str | None = None
@@ -68,6 +107,7 @@ class ReprintRequest(BaseModel):
 
 
 class TriggerScanRequest(BaseModel):
+    printer_id: int | None = None
     source: str = "Platen"
     dpi: int = 300
     color_mode: str = "RGB24"
@@ -87,6 +127,7 @@ class ZipScansRequest(BaseModel):
 
 class PrintScanRequest(BaseModel):
     rel_path: str
+    printer_id: int | None = None
     copies: int = Field(default=1, ge=1, le=99)
     sides: str = "one-sided"
     media: str = "iso_a4_210x297mm"
@@ -103,8 +144,12 @@ class ManagerContext:
         self.start_background = start_background
         self.db = Database(cfg.db_path)
         self.ha = HomeAssistantNotifier(cfg.supervisor_token)
-        self.cups = CupsPrintManager(cfg, self.db, event_callback=self.on_event)
-        self.escl = EsclScannerClient(cfg)
+        self.fleet = PrinterFleetManager(
+            cfg,
+            self.db,
+            event_callback=self.on_event,
+            start_mdns=start_background,
+        )
         if cfg.use_remote_ftp_scans:
             self.scans: ScansManager | RemoteFtpScansManager = RemoteFtpScansManager(
                 host=cfg.remote_ftp_host,
@@ -118,17 +163,19 @@ class ManagerContext:
             )
         else:
             self.scans = ScansManager(cfg.scans_dir, cfg.thumbnails_dir)
-        self.zeroconf = ZeroconfFallbackBroadcaster(cfg)
         self.ftp: FtpScanReceiver | None = None
-        self.escl_status: dict[str, Any] = {
-            "online": False,
-            "enabled": cfg.escl_enabled,
-            "state": "Unknown",
-            "adf_state": "Unknown",
-            "adf_loaded": False,
-        }
         self._tasks: list[asyncio.Task[Any]] = []
         self._stop_event = asyncio.Event()
+
+    @property
+    def cups(self) -> CupsPrintManager:
+        """Default printer's CUPS manager (kept for backwards compatibility)."""
+        return self.fleet.resolve(None).cups
+
+    @property
+    def escl(self) -> EsclScannerClient:
+        """Default printer's eSCL scanner client."""
+        return self.fleet.resolve(None).escl
 
     async def on_event(self, event_name: str, payload: dict[str, Any]) -> None:
         await self.ha.fire_event(event_name, payload)
@@ -140,8 +187,7 @@ class ManagerContext:
     async def startup(self) -> None:
         self.cfg.ensure_directories()
         await self.db.connect()
-        await self.cups.initialize()
-        # Prime scan detector baseline
+        await self.fleet.initialize()
         try:
             await asyncio.to_thread(self.scans.detect_new_scans)
         except Exception as exc:
@@ -152,7 +198,6 @@ class ManagerContext:
             if self.cfg.ftp_enabled and not self.cfg.use_remote_ftp_scans:
                 self.ftp = FtpScanReceiver(self.cfg, loop, on_scan_received=self.on_ftp_scan_received)
                 self.ftp.start()
-            await self.zeroconf.start()
 
             self._tasks.append(asyncio.create_task(self._cups_sync_loop(), name="cups-sync"))
             self._tasks.append(asyncio.create_task(self._hardware_poll_loop(), name="hardware-poll"))
@@ -167,20 +212,20 @@ class ManagerContext:
         self._tasks.clear()
         if self.ftp:
             self.ftp.stop()
-        await self.zeroconf.stop()
+        await self.fleet.shutdown()
         await self.db.close()
 
-    async def refresh_all(self) -> dict[str, Any]:
-        hw = await self.cups.poll_hardware()
-        await self.cups.sync_cups_jobs()
-        if self.cfg.escl_enabled:
-            self.escl_status = await self.escl.get_status()
-        return hw
+    async def refresh_all(self, printer_id: int | None = None) -> dict[str, Any]:
+        if printer_id is not None:
+            return await self.fleet.refresh_printer(printer_id)
+        await self.fleet.poll_all_hardware()
+        await self.fleet.sync_all_cups_jobs()
+        return self.fleet.resolve(None).cups.hardware_status
 
     async def _cups_sync_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                await self.cups.sync_cups_jobs()
+                await self.fleet.sync_all_cups_jobs()
             except Exception as exc:
                 logger.debug("CUPS sync loop error: %s", exc)
             try:
@@ -191,9 +236,7 @@ class ManagerContext:
     async def _hardware_poll_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                await self.cups.poll_hardware()
-                if self.cfg.escl_enabled:
-                    self.escl_status = await self.escl.get_status()
+                await self.fleet.poll_all_hardware()
             except Exception as exc:
                 logger.debug("Hardware poll error: %s", exc)
             try:
@@ -220,40 +263,30 @@ class ManagerContext:
             except asyncio.TimeoutError:
                 pass
 
-    def build_connection_info(self) -> dict[str, Any]:
+    def build_connection_info(self, mp: ManagedPrinter | None = None) -> dict[str, Any]:
+        target = mp or self.fleet.resolve(None)
         net = detect_network_info()
         lan_ip = net["lan_ip"]
         ts_ip = net["tailscale_ip"]
-        q = self.cfg.queue_name
-        cport = self.cfg.cups_port
         wport = self.cfg.web_port
+        urls = target.connection_urls(net)
 
         return {
             "hostname": net["hostname"],
             "lan_ip": lan_ip,
             "tailscale_ip": ts_ip,
-            "printer_host": self.cfg.printer_host,
-            "printer_uri": self.cups.active_cups_uri,
-            "printer_name": self.cfg.printer_name,
-            "queue_name": q,
+            "printer_id": target.id,
+            "printer_host": target.record["host"],
+            "printer_uri": target.cups.active_cups_uri,
+            "printer_name": target.name,
+            "queue_name": target.queue_name,
             "web_port": wport,
-            "cups_port": cport,
+            "cups_port": self.cfg.cups_port,
             "lan_web_url": f"http://{lan_ip}:{wport}/" if wport > 0 else None,
             "tailscale_web_url": f"http://{ts_ip}:{wport}/" if (ts_ip and wport > 0) else None,
-            "lan_ipp_url": f"ipp://{lan_ip}:{cport}/printers/{q}",
-            "lan_android_manual_path": f"{lan_ip}/printers/{q}" if cport == 631 else f"{lan_ip}:{cport}/printers/{q}",
-            "tailscale_ipp_url": f"ipp://{ts_ip}:{cport}/printers/{q}" if ts_ip else None,
-            "tailscale_android_manual_path": (
-                (f"{ts_ip}/printers/{q}" if cport == 631 else f"{ts_ip}:{cport}/printers/{q}")
-                if ts_ip
-                else None
-            ),
+            **urls,
             "mdns_enabled": self.cfg.enable_mdns,
-            "mdns_backend": (
-                "avahi"
-                if self.cfg.avahi_active
-                else ("zeroconf" if self.zeroconf.active else "inactive")
-            ),
+            "mdns_backend": self.fleet.mdns_backend_status(),
             "ftp": (
                 {
                     "mode": "remote_ftp",
@@ -280,6 +313,14 @@ class ManagerContext:
                 }
             ),
         }
+
+    async def serialize_fleet(self) -> list[dict[str, Any]]:
+        net = detect_network_info()
+        out: list[dict[str, Any]] = []
+        for mp in self.fleet.all_ordered():
+            p_stats = await self.db.get_stats(printer_id=mp.id)
+            out.append(mp.serialize(net, stats=p_stats))
+        return out
 
 
 # ----------------------------------------------------------------------
@@ -309,7 +350,6 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         token = ctx.cfg.api_token
         if not token:
             return
-        # Always trust Home Assistant Ingress proxy requests
         client_host = request.client.host if request.client else ""
         if request.headers.get("X-Ingress-Path") and client_host in {"172.30.32.2", "127.0.0.1", "::1"}:
             return
@@ -319,6 +359,12 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         if auth_header == f"Bearer {token}" or header_token == token or query_token == token:
             return
         raise HTTPException(status_code=401, detail="Invalid or missing API token")
+
+    def resolve_printer(printer_id: int | None) -> ManagedPrinter:
+        try:
+            return ctx.fleet.resolve(printer_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     def client_origin_host(request: Request) -> str:
         fwd = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
@@ -334,7 +380,6 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             return "tailscale_web"
         return explicit_source or "web_ui"
 
-    # Static assets
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -350,34 +395,97 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
 
     # ------------------------------------------------------------------
-    # Health & Status
+    # Health, Status & Multi-Printer Fleet Endpoints
     # ------------------------------------------------------------------
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        default_p = ctx.fleet.get_default()
         return {
             "status": "ok",
             "version": __version__,
-            "printer_name": ctx.cfg.printer_name,
-            "queue_name": ctx.cfg.queue_name,
+            "printer_name": default_p.name if default_p else ctx.cfg.printer_name,
+            "queue_name": default_p.queue_name if default_p else ctx.cfg.queue_name,
+            "printers_count": len(ctx.fleet.printers),
         }
 
+    @app.get("/api/printers", dependencies=[Depends(verify_access)])
+    async def list_printers() -> dict[str, Any]:
+        items = await ctx.serialize_fleet()
+        return {"printers": items, "count": len(items)}
+
+    @app.post("/api/printers", dependencies=[Depends(verify_access)])
+    async def create_printer(body: PrinterCreateRequest) -> dict[str, Any]:
+        try:
+            mp = await ctx.fleet.add_printer(**body.model_dump())
+            return {"ok": True, "printer": mp.serialize()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/printers/{printer_id}", dependencies=[Depends(verify_access)])
+    async def update_printer(printer_id: int, body: PrinterUpdateRequest) -> dict[str, Any]:
+        try:
+            mp = await ctx.fleet.update_printer(printer_id, **body.model_dump(exclude_unset=True))
+            return {"ok": True, "printer": mp.serialize()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/printers/{printer_id}", dependencies=[Depends(verify_access)])
+    async def delete_printer(printer_id: int) -> dict[str, Any]:
+        try:
+            deleted = await ctx.fleet.delete_printer(printer_id)
+            return {"ok": True, "deleted": deleted}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/printers/{printer_id}/default", dependencies=[Depends(verify_access)])
+    async def set_default_printer(printer_id: int) -> dict[str, Any]:
+        try:
+            mp = await ctx.fleet.set_default_printer(printer_id)
+            return {"ok": True, "printer": mp.serialize()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/printers/{printer_id}/resync", dependencies=[Depends(verify_access)])
+    async def resync_printer_cups(printer_id: int) -> dict[str, Any]:
+        mp = resolve_printer(printer_id)
+        res = await mp.cups.ensure_cups_queue(force_reconfigure=True)
+        await ctx.db.log_activity("system", f"[{mp.name}] CUPS queue resync: {res.get('message')}")
+        return res
+
+    @app.post("/api/printers/{printer_id}/refresh", dependencies=[Depends(verify_access)])
+    async def refresh_single_printer(printer_id: int) -> dict[str, Any]:
+        resolve_printer(printer_id)
+        hw = await ctx.fleet.refresh_printer(printer_id)
+        mp = resolve_printer(printer_id)
+        return {"ok": True, "printer": hw, "scanner": mp.escl_status}
+
     @app.get("/api/status", dependencies=[Depends(verify_access)])
-    async def get_status() -> dict[str, Any]:
-        stats = await ctx.db.get_stats(ctx.cfg.archive_dir)
+    async def get_status(printer_id: int | None = Query(default=None)) -> dict[str, Any]:
+        mp = resolve_printer(printer_id)
+        stats = await ctx.db.get_stats(ctx.cfg.archive_dir, printer_id=mp.id)
+        global_stats = await ctx.db.get_stats(ctx.cfg.archive_dir)
         scans = await asyncio.to_thread(ctx.scans.list_scans, sort="newest")
         storage = ctx.scans.storage_info()
+        printers_list = await ctx.serialize_fleet()
         return {
             "version": __version__,
-            "printer": ctx.cups.hardware_status,
-            "scanner": ctx.escl_status,
+            "selected_printer_id": mp.id,
+            "printer": mp.cups.hardware_status,
+            "scanner": mp.escl_status,
+            "printers": printers_list,
             "stats": stats,
+            "global_stats": global_stats,
             "scans_summary": {
                 "count": len(scans),
                 "latest": scans[0] if scans else None,
                 "scans_dir": ctx.scans.location_label,
                 "storage": storage,
             },
-            "connection": ctx.build_connection_info(),
+            "connection": ctx.build_connection_info(mp),
             "archive": {
                 "enabled": ctx.cfg.archive_enabled,
                 "max_jobs": ctx.cfg.archive_max_jobs,
@@ -386,20 +494,35 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         }
 
     @app.get("/api/ha/state", dependencies=[Depends(verify_access)])
-    async def get_ha_state() -> dict[str, Any]:
+    async def get_ha_state(printer_id: int | None = Query(default=None)) -> dict[str, Any]:
         """Compact state payload consumed by the companion Home Assistant custom integration."""
-        stats = await ctx.db.get_stats(ctx.cfg.archive_dir)
-        latest_job = await ctx.db.get_latest_job()
+        mp = resolve_printer(printer_id)
+        stats = await ctx.db.get_stats(ctx.cfg.archive_dir, printer_id=mp.id if printer_id is not None else None)
+        latest_job = await ctx.db.get_latest_job(printer_id=mp.id if printer_id is not None else None)
         scans = await asyncio.to_thread(ctx.scans.list_scans, sort="newest")
         latest_scan = scans[0] if scans else None
-        hw = ctx.cups.hardware_status
-        conn = ctx.build_connection_info()
+        hw = mp.cups.hardware_status
+        conn = ctx.build_connection_info(mp)
 
         return {
             "version": __version__,
-            "printer_name": ctx.cfg.printer_name,
-            "printer_host": ctx.cfg.printer_host,
-            "queue_name": ctx.cfg.queue_name,
+            "printer_id": mp.id,
+            "printer_name": mp.name,
+            "printer_host": mp.record["host"],
+            "queue_name": mp.queue_name,
+            "printers_count": len(ctx.fleet.printers),
+            "printers": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "queue_name": p.queue_name,
+                    "host": p.record["host"],
+                    "online": bool(p.cups.hardware_status.get("online")),
+                    "state": p.cups.hardware_status.get("state", "unknown"),
+                    "is_default": bool(p.record.get("is_default")),
+                }
+                for p in ctx.fleet.all_ordered()
+            ],
             "online": bool(hw.get("online")),
             "problem": bool(hw.get("problem")),
             "state": hw.get("state", "unknown"),
@@ -414,8 +537,8 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             "supports_color": bool(hw.get("supports_color")),
             "supports_duplex": bool(hw.get("supports_duplex", True)),
             "lifetime_pages": hw.get("lifetime_pages"),
-            "queue_paused": ctx.cups.queue_paused,
-            "hold_new_jobs": ctx.cups.hold_new_jobs,
+            "queue_paused": mp.cups.queue_paused,
+            "hold_new_jobs": mp.cups.hold_new_jobs,
             "active_jobs": stats["active_jobs"],
             "held_jobs": stats["held_jobs"],
             "total_jobs": stats["total_jobs"],
@@ -425,51 +548,59 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             "last_job": latest_job,
             "scans_count": len(scans),
             "latest_scan": latest_scan,
-            "scanner_online": bool(ctx.escl_status.get("online")),
-            "scanner_state": ctx.escl_status.get("state", "Unknown"),
-            "adf_loaded": bool(ctx.escl_status.get("adf_loaded")),
+            "scanner_online": bool(mp.escl_status.get("online")),
+            "scanner_state": mp.escl_status.get("state", "Unknown"),
+            "adf_loaded": bool(mp.escl_status.get("adf_loaded")),
             "lan_ipp_url": conn["lan_ipp_url"],
             "tailscale_ipp_url": conn["tailscale_ipp_url"],
             "tailscale_web_url": conn["tailscale_web_url"],
         }
 
     @app.post("/api/refresh", dependencies=[Depends(verify_access)])
-    async def refresh_now() -> dict[str, Any]:
-        hw = await ctx.refresh_all()
-        return {"ok": True, "printer": hw, "scanner": ctx.escl_status}
+    async def refresh_now(printer_id: int | None = Query(default=None)) -> dict[str, Any]:
+        if printer_id is not None:
+            resolve_printer(printer_id)
+        hw = await ctx.refresh_all(printer_id=printer_id)
+        mp = resolve_printer(printer_id)
+        return {"ok": True, "printer": hw, "scanner": mp.escl_status}
 
     @app.post("/api/cups/resync", dependencies=[Depends(verify_access)])
-    async def resync_cups() -> dict[str, Any]:
-        res = await ctx.cups.ensure_cups_queue(force_reconfigure=True)
-        await ctx.db.log_activity("system", f"CUPS queue resync: {res.get('message')}")
+    async def resync_cups(printer_id: int | None = Query(default=None)) -> dict[str, Any]:
+        mp = resolve_printer(printer_id)
+        res = await mp.cups.ensure_cups_queue(force_reconfigure=True)
+        await ctx.db.log_activity("system", f"[{mp.name}] CUPS queue resync: {res.get('message')}")
         return res
 
     @app.get("/api/discover", dependencies=[Depends(verify_access)])
     async def discover_printers(timeout: float = Query(default=3.0, ge=1.0, le=8.0)) -> dict[str, Any]:
         """Discover IPP/AirPrint/Mopria printers on the local network via mDNS."""
-        printers = await discover_network_printers(timeout=timeout, exclude_uuid=ctx.cfg.printer_uuid)
+        printers = await discover_network_printers(timeout=timeout, exclude_uuids=ctx.fleet.all_uuids())
         return {"printers": printers, "count": len(printers)}
 
     # ------------------------------------------------------------------
     # Queue Controls
     # ------------------------------------------------------------------
     @app.post("/api/queue/pause", dependencies=[Depends(verify_access)])
-    async def pause_queue() -> dict[str, Any]:
-        return await ctx.cups.set_queue_paused(True)
+    async def pause_queue(printer_id: int | None = Query(default=None)) -> dict[str, Any]:
+        mp = resolve_printer(printer_id)
+        return await mp.cups.set_queue_paused(True)
 
     @app.post("/api/queue/resume", dependencies=[Depends(verify_access)])
-    async def resume_queue() -> dict[str, Any]:
-        return await ctx.cups.set_queue_paused(False)
+    async def resume_queue(printer_id: int | None = Query(default=None)) -> dict[str, Any]:
+        mp = resolve_printer(printer_id)
+        return await mp.cups.set_queue_paused(False)
 
     @app.post("/api/queue/hold-mode", dependencies=[Depends(verify_access)])
     async def set_hold_mode(body: HoldModeRequest) -> dict[str, Any]:
-        return await ctx.cups.set_hold_new_jobs(body.enabled)
+        mp = resolve_printer(body.printer_id)
+        return await mp.cups.set_hold_new_jobs(body.enabled)
 
     # ------------------------------------------------------------------
     # Print Jobs & Print Submission
     # ------------------------------------------------------------------
     @app.get("/api/jobs", dependencies=[Depends(verify_access)])
     async def list_jobs(
+        printer_id: int | None = Query(default=None),
         status: str | None = Query(default=None),
         active_only: bool = Query(default=False),
         source: str | None = Query(default=None),
@@ -478,6 +609,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         jobs, total = await ctx.db.list_jobs(
+            printer_id=printer_id,
             status=status,
             active_only=active_only,
             source=source,
@@ -501,6 +633,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
     async def print_upload(
         request: Request,
         file: UploadFile = File(...),
+        printer_id: int | None = Form(default=None),
         title: str = Form(default=""),
         copies: int = Form(default=1),
         sides: str = Form(default="one-sided"),
@@ -512,6 +645,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         hold: bool | None = Form(default=None),
         source: str = Form(default="web_ui"),
     ) -> dict[str, Any]:
+        mp = resolve_printer(printer_id)
         raw = await file.read()
         if not raw:
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
@@ -521,7 +655,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         filename = file.filename or "document.pdf"
         job_title = title.strip() or Path(filename).stem or filename
         try:
-            job = await ctx.cups.submit_print_job(
+            job = await mp.cups.submit_print_job(
                 raw,
                 title=job_title,
                 filename=filename,
@@ -544,9 +678,10 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
 
     @app.post("/api/print/text", dependencies=[Depends(verify_access)])
     async def print_text(request: Request, body: TextPrintRequest) -> dict[str, Any]:
+        mp = resolve_printer(body.printer_id)
         pdf_bytes, _ = text_to_pdf(body.text, title=body.title, media=body.media)
         try:
-            job = await ctx.cups.submit_print_job(
+            job = await mp.cups.submit_print_job(
                 pdf_bytes,
                 title=body.title,
                 filename=f"{body.title[:60]}.pdf",
@@ -566,6 +701,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
 
     @app.post("/api/print/url", dependencies=[Depends(verify_access)])
     async def print_url(request: Request, body: UrlPrintRequest) -> dict[str, Any]:
+        mp = resolve_printer(body.printer_id)
         if not body.url.startswith(("http://", "https://")):
             raise HTTPException(status_code=400, detail="Only http:// and https:// URLs are supported")
         try:
@@ -581,7 +717,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         fname = Path(body.url.split("?")[0]).name or "remote_document.pdf"
         job_title = (body.title or "").strip() or Path(fname).stem or "Remote Document"
         try:
-            job = await ctx.cups.submit_print_job(
+            job = await mp.cups.submit_print_job(
                 raw,
                 title=job_title,
                 filename=fname,
@@ -600,24 +736,28 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(verify_access)])
     async def cancel_job(job_id: int) -> dict[str, Any]:
-        try:
-            return {"ok": True, "job": await ctx.cups.cancel_job(job_id)}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        job = await ctx.db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        mp = ctx.fleet.resolve_for_job(job)
+        return {"ok": True, "job": await mp.cups.cancel_job(job_id)}
 
     @app.post("/api/jobs/{job_id}/hold", dependencies=[Depends(verify_access)])
     async def hold_job(job_id: int) -> dict[str, Any]:
-        try:
-            return {"ok": True, "job": await ctx.cups.hold_job(job_id)}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        job = await ctx.db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        mp = ctx.fleet.resolve_for_job(job)
+        return {"ok": True, "job": await mp.cups.hold_job(job_id)}
 
     @app.post("/api/jobs/{job_id}/release", dependencies=[Depends(verify_access)])
     async def release_job(job_id: int) -> dict[str, Any]:
+        job = await ctx.db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+        mp = ctx.fleet.resolve_for_job(job)
         try:
-            return {"ok": True, "job": await ctx.cups.release_job(job_id)}
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            return {"ok": True, "job": await mp.cups.release_job(job_id)}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -625,8 +765,9 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
     async def reprint_job(request: Request, job_id: int, body: ReprintRequest | None = None) -> dict[str, Any]:
         opts = body or ReprintRequest()
         try:
-            new_job = await ctx.cups.reprint_job(
+            new_job = await ctx.fleet.reprint_job(
                 job_id,
+                target_printer_id=opts.printer_id,
                 copies=opts.copies,
                 sides=opts.sides,
                 media=opts.media,
@@ -674,14 +815,16 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         search: str | None = Query(default=None),
         sort: str = Query(default="newest"),
         refresh: bool = Query(default=False),
+        printer_id: int | None = Query(default=None),
     ) -> dict[str, Any]:
+        mp = resolve_printer(printer_id)
         items = await asyncio.to_thread(ctx.scans.list_scans, search=search, sort=sort, force_refresh=refresh)
         return {
             "scans": items,
             "count": len(items),
             "scans_dir": ctx.scans.location_label,
             "storage": ctx.scans.storage_info(),
-            "scanner": ctx.escl_status,
+            "scanner": mp.escl_status,
         }
 
     @app.get("/api/scans/latest", dependencies=[Depends(verify_access)])
@@ -690,15 +833,17 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
         return {"latest": latest}
 
     @app.get("/api/scans/status", dependencies=[Depends(verify_access)])
-    async def scanner_status() -> dict[str, Any]:
-        ctx.escl_status = await ctx.escl.get_status()
-        caps = await ctx.escl.get_capabilities()
-        return {"status": ctx.escl_status, "capabilities": caps, "storage": ctx.scans.storage_info()}
+    async def scanner_status(printer_id: int | None = Query(default=None)) -> dict[str, Any]:
+        mp = resolve_printer(printer_id)
+        mp.escl_status = await mp.escl.get_status()
+        caps = await mp.escl.get_capabilities()
+        return {"status": mp.escl_status, "capabilities": caps, "storage": ctx.scans.storage_info()}
 
     @app.post("/api/scans/trigger", dependencies=[Depends(verify_access)])
     async def trigger_scan(body: TriggerScanRequest) -> dict[str, Any]:
+        mp = resolve_printer(body.printer_id)
         try:
-            result = await ctx.escl.scan_to_storage(
+            result = await mp.escl.scan_to_storage(
                 ctx.scans,
                 source=body.source,
                 dpi=body.dpi,
@@ -707,14 +852,13 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
                 paper_size=body.paper_size,
                 prefix=body.prefix,
             )
-            # Update watcher baseline so it doesn't double-fire
             await asyncio.to_thread(ctx.scans.detect_new_scans)
             await ctx.db.log_activity(
                 "scan",
-                f"Scanned {result['pages']} page(s) from {result['source']} -> {result['primary_file']}",
-                result,
+                f"[{mp.name}] Scanned {result['pages']} page(s) from {result['source']} -> {result['primary_file']}",
+                {**result, "printer_id": mp.id, "printer_name": mp.name},
             )
-            await ctx.ha.fire_event("scan_received", {**result, "via": "escl"})
+            await ctx.ha.fire_event("scan_received", {**result, "via": "escl", "printer_name": mp.name})
             return {"ok": True, "scan": result}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -803,6 +947,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
 
     @app.post("/api/scans/print", dependencies=[Depends(verify_access)])
     async def print_scan(request: Request, body: PrintScanRequest) -> dict[str, Any]:
+        mp = resolve_printer(body.printer_id)
         try:
             raw_bytes, entry = await asyncio.to_thread(ctx.scans.read_file_bytes, body.rel_path)
         except PermissionError as exc:
@@ -813,7 +958,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         try:
-            job = await ctx.cups.submit_print_job(
+            job = await mp.cups.submit_print_job(
                 raw_bytes,
                 title=f"Scan: {entry['name']}",
                 filename=entry["name"],
@@ -862,7 +1007,6 @@ async def _serve_dual(cfg: AppConfig) -> None:
         await server.serve()
         return
 
-    # Dual-listener mode: run FastAPI lifespan ONCE on the primary server, disable lifespan on secondary
     logger.info(
         "Starting Paper Printer Manager on direct port %s (LAN/Tailscale) AND HA Ingress port %s",
         ports[0],

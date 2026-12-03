@@ -14,6 +14,7 @@ from homeassistant.helpers import config_validation as cv
 from .const import (
     CONF_API_TOKEN,
     CONF_BASE_URL,
+    CONF_PRINTER_ID,
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -39,6 +40,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     scan_interval = int(
         entry.options.get(CONF_SCAN_INTERVAL, entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
     )
+    printer_id = entry.data.get(CONF_PRINTER_ID)
 
     coordinator = PaperPrinterCoordinator(
         hass,
@@ -46,6 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         base_url=base_url,
         api_token=api_token,
         scan_interval=scan_interval,
+        printer_id=int(printer_id) if printer_id is not None else None,
     )
     await coordinator.async_config_entry_first_refresh()
 

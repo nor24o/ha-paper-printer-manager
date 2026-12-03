@@ -46,8 +46,31 @@ class Database:
     async def _init_schema(self) -> None:
         await self.conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS printers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                queue_name TEXT NOT NULL UNIQUE,
+                host TEXT NOT NULL,
+                uri TEXT NOT NULL DEFAULT '',
+                location TEXT NOT NULL DEFAULT 'Home Office',
+                color_mode TEXT NOT NULL DEFAULT 'auto',
+                duplex_mode TEXT NOT NULL DEFAULT 'auto',
+                snmp_enabled INTEGER NOT NULL DEFAULT 1,
+                snmp_community TEXT NOT NULL DEFAULT 'public',
+                escl_enabled INTEGER NOT NULL DEFAULT 1,
+                escl_scheme TEXT NOT NULL DEFAULT 'http',
+                escl_port INTEGER NOT NULL DEFAULT 80,
+                queue_paused INTEGER NOT NULL DEFAULT 0,
+                hold_new_jobs INTEGER NOT NULL DEFAULT 0,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS print_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                printer_id INTEGER,
+                printer_name TEXT NOT NULL DEFAULT '',
                 cups_job_id INTEGER UNIQUE,
                 title TEXT NOT NULL,
                 source TEXT NOT NULL DEFAULT 'unknown',
@@ -89,6 +112,14 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at DESC);
             """
         )
+        # Safe idempotent migration for pre-v1.3.0 databases
+        cur = await self.conn.execute("PRAGMA table_info(print_jobs)")
+        cols = {row["name"] for row in await cur.fetchall()}
+        if "printer_id" not in cols:
+            await self.conn.execute("ALTER TABLE print_jobs ADD COLUMN printer_id INTEGER")
+        if "printer_name" not in cols:
+            await self.conn.execute("ALTER TABLE print_jobs ADD COLUMN printer_name TEXT NOT NULL DEFAULT ''")
+        await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_print_jobs_printer ON print_jobs(printer_id)")
         await self.conn.commit()
 
     # ------------------------------------------------------------------
@@ -152,6 +183,138 @@ class Database:
         return result
 
     # ------------------------------------------------------------------
+    # Managed Printers CRUD
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_printer(row: aiosqlite.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        for bcol in ("snmp_enabled", "escl_enabled", "queue_paused", "hold_new_jobs", "is_default"):
+            if bcol in d:
+                d[bcol] = bool(d[bcol])
+        return d
+
+    async def list_printers(self) -> list[dict[str, Any]]:
+        cur = await self.conn.execute("SELECT * FROM printers ORDER BY is_default DESC, id ASC")
+        return [self._row_to_printer(r) for r in await cur.fetchall()]  # type: ignore[misc]
+
+    async def get_printer(self, printer_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM printers WHERE id = ?", (printer_id,))
+        return self._row_to_printer(await cur.fetchone())
+
+    async def get_printer_by_queue(self, queue_name: str) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM printers WHERE queue_name = ?", (queue_name,))
+        return self._row_to_printer(await cur.fetchone())
+
+    async def create_printer(
+        self,
+        *,
+        name: str,
+        queue_name: str,
+        host: str,
+        uri: str = "",
+        location: str = "Home Office",
+        color_mode: str = "auto",
+        duplex_mode: str = "auto",
+        snmp_enabled: bool = True,
+        snmp_community: str = "public",
+        escl_enabled: bool = True,
+        escl_scheme: str = "http",
+        escl_port: int = 80,
+        queue_paused: bool = False,
+        hold_new_jobs: bool = False,
+        is_default: bool = False,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        existing = await self.list_printers()
+        make_default = bool(is_default or not existing)
+        if make_default:
+            await self.conn.execute("UPDATE printers SET is_default = 0")
+
+        cur = await self.conn.execute(
+            """
+            INSERT INTO printers (
+                name, queue_name, host, uri, location, color_mode, duplex_mode,
+                snmp_enabled, snmp_community, escl_enabled, escl_scheme, escl_port,
+                queue_paused, hold_new_jobs, is_default, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                name.strip(),
+                queue_name.strip(),
+                host.strip(),
+                uri.strip(),
+                location.strip(),
+                color_mode,
+                duplex_mode,
+                1 if snmp_enabled else 0,
+                snmp_community.strip() or "public",
+                1 if escl_enabled else 0,
+                escl_scheme.strip().lower() or "http",
+                int(escl_port),
+                1 if queue_paused else 0,
+                1 if hold_new_jobs else 0,
+                1 if make_default else 0,
+                now,
+                now,
+            ),
+        )
+        await self.conn.commit()
+        return await self.get_printer(int(cur.lastrowid))  # type: ignore[return-value]
+
+    async def update_printer(self, printer_id: int, **fields: Any) -> dict[str, Any] | None:
+        allowed = {
+            "name",
+            "queue_name",
+            "host",
+            "uri",
+            "location",
+            "color_mode",
+            "duplex_mode",
+            "snmp_enabled",
+            "snmp_community",
+            "escl_enabled",
+            "escl_scheme",
+            "escl_port",
+            "queue_paused",
+            "hold_new_jobs",
+            "is_default",
+        }
+        bool_cols = {"snmp_enabled", "escl_enabled", "queue_paused", "hold_new_jobs", "is_default"}
+        updates: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed or v is None:
+                continue
+            updates[k] = (1 if v else 0) if k in bool_cols else v
+        if not updates:
+            return await self.get_printer(printer_id)
+
+        if updates.get("is_default") == 1:
+            await self.conn.execute("UPDATE printers SET is_default = 0")
+
+        updates["updated_at"] = utc_now_iso()
+        set_clause = ", ".join(f"{col} = ?" for col in updates)
+        await self.conn.execute(
+            f"UPDATE printers SET {set_clause} WHERE id = ?",
+            list(updates.values()) + [printer_id],
+        )
+        await self.conn.commit()
+        return await self.get_printer(printer_id)
+
+    async def delete_printer(self, printer_id: int) -> dict[str, Any] | None:
+        printer = await self.get_printer(printer_id)
+        if not printer:
+            return None
+        await self.conn.execute("DELETE FROM printers WHERE id = ?", (printer_id,))
+        await self.conn.commit()
+        if printer.get("is_default"):
+            remaining = await self.list_printers()
+            if remaining:
+                await self.update_printer(remaining[0]["id"], is_default=True)
+        return printer
+
+    # ------------------------------------------------------------------
     # Print jobs CRUD & sync
     # ------------------------------------------------------------------
     async def create_job(
@@ -159,6 +322,8 @@ class Database:
         *,
         title: str,
         source: str,
+        printer_id: int | None = None,
+        printer_name: str = "",
         origin_user: str = "",
         origin_host: str = "",
         status: str = "pending",
@@ -180,13 +345,15 @@ class Database:
         cursor = await self.conn.execute(
             """
             INSERT INTO print_jobs (
-                cups_job_id, title, source, origin_user, origin_host,
+                printer_id, printer_name, cups_job_id, title, source, origin_user, origin_host,
                 status, status_message, copies, sides, media, pages,
                 file_size, document_format, archive_path, original_filename,
                 created_at, completed_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                printer_id,
+                printer_name,
                 cups_job_id,
                 title,
                 source,
@@ -222,6 +389,8 @@ class Database:
 
     async def update_job(self, job_id: int, **fields: Any) -> dict[str, Any] | None:
         allowed = {
+            "printer_id",
+            "printer_name",
             "cups_job_id",
             "title",
             "source",
@@ -270,6 +439,7 @@ class Database:
     async def list_jobs(
         self,
         *,
+        printer_id: int | None = None,
         status: str | None = None,
         active_only: bool = False,
         search: str | None = None,
@@ -279,6 +449,10 @@ class Database:
     ) -> tuple[list[dict[str, Any]], int]:
         where_parts: list[str] = []
         params: list[Any] = []
+
+        if printer_id is not None:
+            where_parts.append("printer_id = ?")
+            params.append(int(printer_id))
 
         if active_only:
             where_parts.append("status IN ('pending', 'held', 'printing')")
@@ -293,9 +467,9 @@ class Database:
         if search:
             q = f"%{search.strip()}%"
             where_parts.append(
-                "(title LIKE ? OR origin_user LIKE ? OR origin_host LIKE ? OR original_filename LIKE ?)"
+                "(title LIKE ? OR origin_user LIKE ? OR origin_host LIKE ? OR original_filename LIKE ? OR printer_name LIKE ?)"
             )
-            params.extend([q, q, q, q])
+            params.extend([q, q, q, q, q])
 
         where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
@@ -312,17 +486,26 @@ class Database:
         rows = [dict(r) for r in await cur.fetchall()]
         return rows, total
 
-    async def get_latest_job(self) -> dict[str, Any] | None:
-        cur = await self.conn.execute("SELECT * FROM print_jobs ORDER BY id DESC LIMIT 1")
+    async def get_latest_job(self, printer_id: int | None = None) -> dict[str, Any] | None:
+        if printer_id is not None:
+            cur = await self.conn.execute(
+                "SELECT * FROM print_jobs WHERE printer_id = ? ORDER BY id DESC LIMIT 1",
+                (int(printer_id),),
+            )
+        else:
+            cur = await self.conn.execute("SELECT * FROM print_jobs ORDER BY id DESC LIMIT 1")
         row = await cur.fetchone()
         return dict(row) if row else None
 
-    async def get_stats(self, archive_dir: Path | None = None) -> dict[str, Any]:
+    async def get_stats(self, archive_dir: Path | None = None, printer_id: int | None = None) -> dict[str, Any]:
         today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         week_start = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
 
+        p_where = "WHERE printer_id = ?" if printer_id is not None else ""
+        p_args: list[Any] = [int(printer_id)] if printer_id is not None else []
+
         cur = await self.conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total_jobs,
                 SUM(CASE WHEN status IN ('pending', 'held', 'printing') THEN 1 ELSE 0 END) AS active_jobs,
@@ -333,13 +516,15 @@ class Database:
                 COALESCE(SUM(CASE WHEN status = 'completed' AND created_at >= ? THEN COALESCE(pages, 1) * COALESCE(copies, 1) ELSE 0 END), 0) AS pages_today,
                 COALESCE(SUM(CASE WHEN status = 'completed' AND created_at >= ? THEN COALESCE(pages, 1) * COALESCE(copies, 1) ELSE 0 END), 0) AS pages_last_7_days
             FROM print_jobs
+            {p_where}
             """,
-            (today_start, week_start),
+            [today_start, week_start] + p_args,
         )
         row = dict(await cur.fetchone())
 
         src_cur = await self.conn.execute(
-            "SELECT source, COUNT(*) AS count FROM print_jobs GROUP BY source ORDER BY count DESC"
+            f"SELECT source, COUNT(*) AS count FROM print_jobs {p_where} GROUP BY source ORDER BY count DESC",
+            p_args,
         )
         by_source = {r["source"]: int(r["count"]) for r in await src_cur.fetchall()}
 

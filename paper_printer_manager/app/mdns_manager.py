@@ -13,7 +13,27 @@ from .config import AppConfig, detect_network_info
 
 logger = logging.getLogger(__name__)
 
-AVAHI_SERVICE_PATH = Path("/etc/avahi/services/paper-printer-manager.service")
+AVAHI_SERVICES_DIR = Path("/etc/avahi/services")
+AVAHI_SERVICE_PATH = AVAHI_SERVICES_DIR / "paper-printer-manager.service"
+
+
+def avahi_service_path_for_queue(queue_name: str, services_dir: Path = AVAHI_SERVICES_DIR) -> Path:
+    safe = "".join(c if c.isalnum() or c in "_-" else "_" for c in queue_name.strip()) or "printer"
+    return services_dir / f"ppm_{safe}.service"
+
+
+def remove_avahi_service_file(queue_name: str, services_dir: Path = AVAHI_SERVICES_DIR) -> None:
+    try:
+        avahi_service_path_for_queue(queue_name, services_dir).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("Could not remove Avahi service for %s: %s", queue_name, exc)
+
+
+def cleanup_legacy_avahi_service(services_dir: Path = AVAHI_SERVICES_DIR) -> None:
+    try:
+        (services_dir / "paper-printer-manager.service").unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _extract_vendor_and_model(make_and_model: str | None) -> tuple[str, str]:
@@ -120,26 +140,27 @@ def render_avahi_service_xml(
 
 def write_avahi_service_file(
     cfg: AppConfig,
-    path: Path = AVAHI_SERVICE_PATH,
+    path: Path | None = None,
     *,
     make_and_model: str | None = None,
     supports_color: bool | None = None,
     supports_duplex: bool | None = None,
 ) -> Path | None:
-    """Write the Avahi XML service file if the directory exists or can be created."""
+    """Write the per-queue Avahi XML service file if the directory exists or can be created."""
+    target = path or avahi_service_path_for_queue(cfg.queue_name)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         xml_content = render_avahi_service_xml(
             cfg,
             make_and_model=make_and_model,
             supports_color=supports_color,
             supports_duplex=supports_duplex,
         )
-        path.write_text(xml_content, encoding="utf-8")
-        logger.info("Wrote Avahi Mopria/AirPrint service XML to %s", path)
-        return path
+        target.write_text(xml_content, encoding="utf-8")
+        logger.info("Wrote Avahi Mopria/AirPrint service XML to %s", target)
+        return target
     except OSError as exc:
-        logger.warning("Could not write Avahi service file %s: %s", path, exc)
+        logger.warning("Could not write Avahi service file %s: %s", target, exc)
         return None
 
 
@@ -147,12 +168,17 @@ async def discover_network_printers(
     *,
     timeout: float = 3.0,
     exclude_uuid: str | None = None,
+    exclude_uuids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Browse local LAN mDNS (_ipp._tcp, _ipps._tcp, _uscan._tcp) to discover network printers."""
     try:
         from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
     except ImportError:
         return []
+
+    ignored_uuids = {u.lower() for u in (exclude_uuids or set())}
+    if exclude_uuid:
+        ignored_uuids.add(exclude_uuid.lower())
 
     def _scan_sync() -> list[dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
@@ -179,7 +205,7 @@ async def discover_network_printers(
                     )
                     for k, v in (info.properties or {}).items()
                 }
-                if exclude_uuid and props.get("uuid", "").lower() == exclude_uuid.lower():
+                if props.get("uuid", "").lower() in ignored_uuids:
                     return
 
                 scheme = "ipps" if stype.startswith("_ipps.") else "ipp"

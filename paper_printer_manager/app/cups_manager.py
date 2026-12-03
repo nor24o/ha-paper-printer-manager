@@ -281,9 +281,12 @@ class CupsPrintManager:
         cfg: AppConfig,
         db: Database,
         event_callback: Callable[[str, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
+        *,
+        printer_id: int | None = None,
     ) -> None:
         self.cfg = cfg
         self.db = db
+        self.printer_id = printer_id
         self.ipp = IppClient(timeout=8.0)
         self.event_callback = event_callback
 
@@ -312,6 +315,12 @@ class CupsPrintManager:
             "markers": [],
             "ipp_ok": False,
             "snmp_ok": False,
+            "protocols": [],
+            "detected_uri": cfg.effective_printer_uri,
+            "cups_available": False,
+            "cups_driver_mode": "uninitialized",
+            "queue_paused": False,
+            "hold_new_jobs": cfg.hold_new_jobs_by_default,
             "last_polled_at": None,
         }
         self._sync_lock = asyncio.Lock()
@@ -333,12 +342,21 @@ class CupsPrintManager:
 
     async def initialize(self) -> None:
         """Load persisted runtime switches and check CUPS availability."""
-        saved_paused = await self.db.get_setting("queue_paused", False)
-        saved_hold = await self.db.get_setting("hold_new_jobs", self.cfg.hold_new_jobs_by_default)
-        self.queue_paused = bool(saved_paused)
-        self.hold_new_jobs = bool(saved_hold)
+        if self.printer_id is not None:
+            rec = await self.db.get_printer(self.printer_id)
+            if rec:
+                self.queue_paused = bool(rec.get("queue_paused"))
+                self.hold_new_jobs = bool(rec.get("hold_new_jobs"))
+        else:
+            saved_paused = await self.db.get_setting("queue_paused", False)
+            saved_hold = await self.db.get_setting("hold_new_jobs", self.cfg.hold_new_jobs_by_default)
+            self.queue_paused = bool(saved_paused)
+            self.hold_new_jobs = bool(saved_hold)
 
         self.cups_available = await self._check_cups_running()
+        self.hardware_status["queue_paused"] = self.queue_paused
+        self.hardware_status["hold_new_jobs"] = self.hold_new_jobs
+        self.hardware_status["cups_available"] = self.cups_available
         if self.cups_available:
             await self.ensure_cups_queue()
             await self._apply_hold_policy_to_cups(self.hold_new_jobs)
@@ -346,6 +364,7 @@ class CupsPrintManager:
                 await self._run_cmd(["cupsdisable", self.cfg.queue_name])
             else:
                 await self._run_cmd(["cupsenable", self.cfg.queue_name])
+            self.hardware_status["cups_driver_mode"] = self.cups_driver_mode
 
     async def _run_cmd(self, cmd: list[str], timeout: float = 15.0) -> tuple[int, str, str]:
         if not shutil.which(cmd[0]):
@@ -448,12 +467,21 @@ class CupsPrintManager:
 
         return {"ok": False, "mode": "failed", "message": err_raw.strip() or err.strip()}
 
-    async def _finalize_queue(self) -> None:
-        await self._run_cmd(["lpadmin", "-d", self.cfg.queue_name])
+    async def _finalize_queue(self, *, set_as_default: bool = False) -> None:
+        if set_as_default:
+            await self._run_cmd(["lpadmin", "-d", self.cfg.queue_name])
         await self._run_cmd(["cupsaccept", self.cfg.queue_name])
         if not self.queue_paused:
             await self._run_cmd(["cupsenable", self.cfg.queue_name])
         await self._apply_hold_policy_to_cups(self.hold_new_jobs)
+
+    async def remove_cups_queue(self) -> None:
+        if self.cups_available:
+            await self._run_cmd(["lpadmin", "-x", self.cfg.queue_name])
+
+    async def set_cups_default(self) -> None:
+        if self.cups_available:
+            await self._run_cmd(["lpadmin", "-d", self.cfg.queue_name])
 
     async def _apply_hold_policy_to_cups(self, hold: bool) -> None:
         if not self.cups_available:
@@ -466,21 +494,29 @@ class CupsPrintManager:
     # ------------------------------------------------------------------
     async def set_queue_paused(self, paused: bool) -> dict[str, Any]:
         self.queue_paused = bool(paused)
-        await self.db.set_setting("queue_paused", self.queue_paused)
+        self.hardware_status["queue_paused"] = self.queue_paused
+        if self.printer_id is not None:
+            await self.db.update_printer(self.printer_id, queue_paused=self.queue_paused)
+        else:
+            await self.db.set_setting("queue_paused", self.queue_paused)
         if self.cups_available:
             cmd = ["cupsdisable", self.cfg.queue_name] if self.queue_paused else ["cupsenable", self.cfg.queue_name]
             await self._run_cmd(cmd)
         action = "paused" if self.queue_paused else "resumed"
-        await self.db.log_activity("queue", f"Print queue {action}")
-        return {"queue_paused": self.queue_paused}
+        await self.db.log_activity("queue", f"[{self.cfg.printer_name}] Print queue {action}")
+        return {"queue_paused": self.queue_paused, "printer_id": self.printer_id}
 
     async def set_hold_new_jobs(self, hold: bool) -> dict[str, Any]:
         self.hold_new_jobs = bool(hold)
-        await self.db.set_setting("hold_new_jobs", self.hold_new_jobs)
+        self.hardware_status["hold_new_jobs"] = self.hold_new_jobs
+        if self.printer_id is not None:
+            await self.db.update_printer(self.printer_id, hold_new_jobs=self.hold_new_jobs)
+        else:
+            await self.db.set_setting("hold_new_jobs", self.hold_new_jobs)
         await self._apply_hold_policy_to_cups(self.hold_new_jobs)
         state_str = "enabled" if self.hold_new_jobs else "disabled"
-        await self.db.log_activity("queue", f"Hold-for-approval mode {state_str}")
-        return {"hold_new_jobs": self.hold_new_jobs}
+        await self.db.log_activity("queue", f"[{self.cfg.printer_name}] Hold-for-approval mode {state_str}")
+        return {"hold_new_jobs": self.hold_new_jobs, "printer_id": self.printer_id}
 
     # ------------------------------------------------------------------
     # Hardware Telemetry Polling (Universal IPP + SNMP)
@@ -600,6 +636,12 @@ class CupsPrintManager:
             any(kw in r.lower() for kw in problem_keywords) for r in reasons
         )
 
+        protocols = []
+        if ipp_data is not None:
+            protocols.append("IPP")
+        if snmp_data is not None:
+            protocols.append("SNMP")
+
         self.hardware_status = {
             "online": online,
             "state": state,
@@ -620,6 +662,8 @@ class CupsPrintManager:
             "markers": (ipp_data or {}).get("markers", []),
             "ipp_ok": ipp_data is not None,
             "snmp_ok": snmp_data is not None,
+            "protocols": protocols,
+            "detected_uri": self.active_cups_uri,
             "cups_available": self.cups_available,
             "cups_driver_mode": self.cups_driver_mode,
             "queue_paused": self.queue_paused,
@@ -680,6 +724,8 @@ class CupsPrintManager:
         job = await self.db.create_job(
             title=title or filename or "Untitled Document",
             source=source,
+            printer_id=self.printer_id,
+            printer_name=self.cfg.printer_name,
             origin_user=origin_user,
             origin_host=origin_host,
             status="held" if should_hold else "pending",
@@ -964,6 +1010,8 @@ class CupsPrintManager:
                     )
                     new_job = await self.db.create_job(
                         cups_job_id=cups_id,
+                        printer_id=self.printer_id,
+                        printer_name=self.cfg.printer_name,
                         title=title,
                         source=source,
                         origin_user=origin_user,

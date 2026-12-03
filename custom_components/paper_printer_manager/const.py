@@ -5,6 +5,7 @@ DOMAIN = "paper_printer_manager"
 CONF_BASE_URL = "base_url"
 CONF_API_TOKEN = "api_token"
 CONF_SCAN_INTERVAL = "scan_interval"
+CONF_PRINTER_ID = "printer_id"
 
 DEFAULT_BASE_URL = "http://localhost:8099"
 DEFAULT_SCAN_INTERVAL = 15

@@ -26,6 +26,7 @@
             <span id="printerStatusBadge" class="status-pill status-unknown">Connecting…</span>
             <span id="printerModelChip" class="cap-chip hidden"></span>
             <span id="printerCapsChip" class="cap-chip hidden"></span>
+            <span id="printerProtocolsWrap" class="row-actions" style="gap:4px;"></span>
             <span id="printerLcdText" class="muted-text"></span>
           </div>
         </div>
@@ -43,6 +44,13 @@
         </button>
       </div>
     </header>
+
+    <!-- Multi-Printer Switcher Bar -->
+    <section class="printer-switcher" id="printerSwitcherBar" aria-label="Managed Printers">
+      <span class="switcher-label">Printers</span>
+      <div id="printerPills" class="row-actions" style="flex:1;"></div>
+      <button id="btnQuickAddPrinter" class="btn btn-secondary btn-xs">+ Add Printer</button>
+    </section>
 
     <!-- Dynamic Universal Supplies & Telemetry Strip -->
     <section class="metrics-grid" id="metricsGrid" aria-label="Printer Telemetry">
@@ -77,7 +85,7 @@
       <button class="tab-btn" data-tab="scans" role="tab">
         📄 Scans <span id="tabScansBadge" class="badge">0</span>
       </button>
-      <button class="tab-btn" data-tab="connect" role="tab">📡 Devices &amp; Tailscale</button>
+      <button class="tab-btn" data-tab="connect" role="tab">📡 Printers &amp; Tailscale</button>
       <button class="tab-btn" data-tab="activity" role="tab">🕒 Activity</button>
     </nav>
 
@@ -97,6 +105,10 @@
             </label>
 
             <div class="form-grid">
+              <div class="field">
+                <label for="printPrinterSelect">Target Printer</label>
+                <select id="printPrinterSelect"></select>
+              </div>
               <div class="field">
                 <label for="printTitle">Job Title (optional)</label>
                 <input type="text" id="printTitle" placeholder="Defaults to filename" />
@@ -216,6 +228,9 @@
             <p class="card-desc" id="historySummary">All prints from Android, Tailscale, LAN, Web UI &amp; Home Assistant</p>
           </div>
           <div class="filters-bar">
+            <select id="historyPrinterFilter">
+              <option value="all">All Printers</option>
+            </select>
             <input type="search" id="historySearch" placeholder="Search title, host, file..." />
             <select id="historyStatusFilter">
               <option value="all">All Statuses</option>
@@ -258,6 +273,10 @@
         </div>
 
         <form id="triggerScanForm" class="scan-controls">
+          <div class="field">
+            <label for="scanPrinterSelect">Scanner / Printer</label>
+            <select id="scanPrinterSelect"></select>
+          </div>
           <div class="field">
             <label for="scanSource">Source</label>
             <select id="scanSource">
@@ -322,15 +341,26 @@
       </section>
     </main>
 
-    <!-- TAB 4: CONNECT ANDROID, TAILSCALE & DISCOVERY -->
+    <!-- TAB 4: MANAGED PRINTERS, DISCOVERY & TAILSCALE -->
     <main class="tab-content" id="tab-connect">
       <section class="card">
         <div class="card-header wrap">
           <div>
-            <h2>🔍 Universal LAN Printer Discovery</h2>
-            <p class="card-desc">Works with HP, Canon, Epson, Brother, Xerox, Kyocera, Ricoh, Samsung &amp; any IPP Everywhere / AirPrint / Mopria printer. Scan your network to find any printer's exact IP and URI.</p>
+            <h2>🖨️ Managed Printers Fleet</h2>
+            <p class="card-desc">Manage multiple network printers from one hub — each gets its own CUPS queue, live telemetry, Android/AirPrint mDNS broadcast, and Tailscale IPP URL.</p>
           </div>
-          <button id="btnDiscoverPrinters" class="btn btn-primary btn-sm">🔎 Scan Network for Printers</button>
+          <button id="btnAddPrinterModal" class="btn btn-primary btn-sm">+ Add Printer Manually</button>
+        </div>
+        <div id="fleetGrid" class="fleet-grid"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>🔍 Universal LAN Printer Discovery</h2>
+            <p class="card-desc">Scan your LAN for HP, Canon, Epson, Brother, Xerox, Kyocera, Ricoh &amp; Samsung IPP/AirPrint/Mopria printers and add them in 1 click.</p>
+          </div>
+          <button id="btnDiscoverPrinters" class="btn btn-secondary btn-sm">🔎 Scan Network for Printers</button>
         </div>
         <div id="discoveredPrintersList" class="discovered-list">
           <div class="muted-text">Click "Scan Network for Printers" to discover IPP / AirPrint / Mopria devices on your LAN.</div>
@@ -495,6 +525,10 @@
         <input type="hidden" id="reprintTargetType" />
         <input type="hidden" id="reprintTargetId" />
         <div class="field">
+          <label for="reprintPrinterSelect">Target Printer</label>
+          <select id="reprintPrinterSelect"></select>
+        </div>
+        <div class="field">
           <label for="reprintCopies">Copies</label>
           <input type="number" id="reprintCopies" min="1" max="99" value="1" />
         </div>
@@ -526,6 +560,78 @@
         <div class="row-actions" style="justify-content:flex-end;margin-top:16px;">
           <button type="button" class="btn btn-ghost" data-close-modal="reprintModal">Cancel</button>
           <button type="submit" class="btn btn-primary">🖨️ Print Now</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add / Edit Printer Modal -->
+  <div id="printerModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="printerModal"></div>
+    <div class="modal-dialog modal-md">
+      <div class="modal-header">
+        <h3 id="printerModalTitle">Add Network Printer</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="printerModal">✕</button>
+      </div>
+      <form id="printerForm" class="modal-body">
+        <input type="hidden" id="pfId" />
+        <div class="form-grid">
+          <div class="field">
+            <label for="pfName">Display Name *</label>
+            <input type="text" id="pfName" placeholder="e.g. HP Color Office (Manager)" required />
+          </div>
+          <div class="field">
+            <label for="pfHost">Printer IP / Hostname *</label>
+            <input type="text" id="pfHost" placeholder="e.g. 192.168.1.60" required />
+          </div>
+          <div class="field">
+            <label for="pfQueue">Queue Name (optional slug)</label>
+            <input type="text" id="pfQueue" placeholder="Auto-generated from name" />
+          </div>
+          <div class="field">
+            <label for="pfLocation">Location</label>
+            <input type="text" id="pfLocation" value="Home Office" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="pfUri">Custom Printer URI (optional — leave empty to auto-probe IPP)</label>
+          <input type="text" id="pfUri" placeholder="ipp://192.168.1.60:631/ipp/print or socket://192.168.1.60:9100" />
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="pfColor">Color Capability</label>
+            <select id="pfColor">
+              <option value="auto">Auto-detect</option>
+              <option value="color">Color</option>
+              <option value="mono">Monochrome</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pfDuplex">Duplex Capability</label>
+            <select id="pfDuplex">
+              <option value="auto">Auto-detect</option>
+              <option value="duplex">Duplex (2-sided)</option>
+              <option value="simplex">Simplex (1-sided)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pfSnmpComm">SNMP Community</label>
+            <input type="text" id="pfSnmpComm" value="public" />
+          </div>
+          <div class="field">
+            <label for="pfEsclPort">AirScan / eSCL Port</label>
+            <input type="number" id="pfEsclPort" min="1" max="65535" value="80" />
+          </div>
+        </div>
+        <div class="checkbox-row">
+          <label class="checkbox-label"><input type="checkbox" id="pfSnmpEnabled" checked /><span>SNMP Telemetry</span></label>
+          <label class="checkbox-label"><input type="checkbox" id="pfEsclEnabled" checked /><span>AirScan / eSCL</span></label>
+          <label class="checkbox-label"><input type="checkbox" id="pfHold" /><span>Hold new jobs</span></label>
+          <label class="checkbox-label"><input type="checkbox" id="pfDefault" /><span>Set as default</span></label>
+        </div>
+        <div class="row-actions" style="justify-content:flex-end;margin-top:14px;">
+          <button type="button" class="btn btn-ghost" data-close-modal="printerModal">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btnSavePrinter">💾 Save Printer</button>
         </div>
       </form>
     </div>
