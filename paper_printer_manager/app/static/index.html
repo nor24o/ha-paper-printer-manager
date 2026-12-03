@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Paper Printer Manager — Brother DCP-L2550DN</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="6 9 6 2 18 2 18 9"></polyline>
+            <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
+            <rect x="6" y="14" width="12" height="8"></rect>
+          </svg>
+        </div>
+        <div>
+          <h1 id="headerPrinterName">Brother DCP-L2550DN</h1>
+          <div class="brand-sub">
+            <span id="printerStatusBadge" class="status-pill status-unknown">Connecting…</span>
+            <span id="printerLcdText" class="muted-text"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button id="btnTogglePause" class="btn btn-secondary btn-sm" title="Pause or resume printing queue">
+          ⏸ Pause Queue
+        </button>
+        <button id="btnToggleHold" class="btn btn-secondary btn-sm" title="Hold incoming jobs until approved">
+          ✋ Hold New Jobs: Off
+        </button>
+        <button id="btnRefreshAll" class="btn btn-ghost btn-sm" title="Refresh hardware & queue">
+          ↻ Refresh
+        </button>
+      </div>
+    </header>
+
+    <!-- Hardware & Telemetry Strip -->
+    <section class="metrics-grid" aria-label="Printer Telemetry">
+      <div class="metric-card">
+        <div class="metric-label">Black Toner</div>
+        <div class="metric-value" id="metricToner">—</div>
+        <div class="progress-track"><div class="progress-bar" id="barToner" style="width:0%"></div></div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Drum Unit Life</div>
+        <div class="metric-value" id="metricDrum">—</div>
+        <div class="progress-track"><div class="progress-bar bar-drum" id="barDrum" style="width:0%"></div></div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Active Queue</div>
+        <div class="metric-value" id="metricActiveJobs">0</div>
+        <div class="metric-sub" id="metricHeldJobs">0 held for approval</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Pages Printed</div>
+        <div class="metric-value" id="metricPagesToday">0</div>
+        <div class="metric-sub" id="metricLifetimePages">Today • Lifetime: —</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Scans Folder</div>
+        <div class="metric-value" id="metricScansCount">0</div>
+        <div class="metric-sub" id="metricScannerState">Scanner: —</div>
+      </div>
+    </section>
+
+    <!-- Primary Tab Navigation -->
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="print" role="tab">🖨️ Print</button>
+      <button class="tab-btn" data-tab="history" role="tab">
+        📋 Queue &amp; History <span id="tabQueueBadge" class="badge hidden">0</span>
+      </button>
+      <button class="tab-btn" data-tab="scans" role="tab">
+        📄 Scans <span id="tabScansBadge" class="badge">0</span>
+      </button>
+      <button class="tab-btn" data-tab="connect" role="tab">📡 Android &amp; Tailscale</button>
+      <button class="tab-btn" data-tab="activity" role="tab">🕒 Activity</button>
+    </nav>
+
+    <!-- TAB 1: QUICK PRINT -->
+    <main class="tab-content active" id="tab-print">
+      <div class="two-col">
+        <section class="card">
+          <h2>Upload &amp; Print Document</h2>
+          <p class="card-desc">Supports PDF, JPG, PNG, WebP, BMP, TIFF, and plain TXT. Images &amp; text are automatically formatted to crisp PDFs.</p>
+
+          <form id="printUploadForm">
+            <label class="dropzone" id="dropzone" for="fileInput">
+              <input type="file" id="fileInput" accept=".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff,.txt" />
+              <div class="dropzone-icon">📎</div>
+              <div class="dropzone-title" id="dropzoneTitle">Tap to choose a file or drag &amp; drop here</div>
+              <div class="dropzone-sub" id="dropzoneSub">Up to 100 MB • Archived automatically for 1-click reprint</div>
+            </label>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="printTitle">Job Title (optional)</label>
+                <input type="text" id="printTitle" placeholder="Defaults to filename" />
+              </div>
+              <div class="field">
+                <label for="printCopies">Copies</label>
+                <input type="number" id="printCopies" min="1" max="99" value="1" />
+              </div>
+              <div class="field">
+                <label for="printSides">Duplex (2-Sided)</label>
+                <select id="printSides">
+                  <option value="one-sided">One-Sided</option>
+                  <option value="two-sided-long-edge">Two-Sided (Long Edge / Book)</option>
+                  <option value="two-sided-short-edge">Two-Sided (Short Edge / Flip)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="printMedia">Paper Size</label>
+                <select id="printMedia">
+                  <option value="iso_a4_210x297mm">A4 (210 × 297 mm)</option>
+                  <option value="na_letter_8.5x11in">Letter (8.5 × 11 in)</option>
+                  <option value="na_legal_8.5x14in">Legal (8.5 × 14 in)</option>
+                  <option value="iso_a5_148x210mm">A5 (148 × 210 mm)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="printPageRanges">Page Range (optional)</label>
+                <input type="text" id="printPageRanges" placeholder="e.g. 1-3, 5" />
+              </div>
+              <div class="field">
+                <label for="printOrientation">Orientation (images)</label>
+                <select id="printOrientation">
+                  <option value="auto">Auto-detect</option>
+                  <option value="portrait">Portrait</option>
+                  <option value="landscape">Landscape</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="checkbox-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="printFitToPage" checked />
+                <span>Fit to page</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="printHoldJob" />
+                <span>Hold in queue (don't print immediately)</span>
+              </label>
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-lg" id="btnSubmitPrint">
+              🖨️ Send to Brother DCP-L2550DN
+            </button>
+          </form>
+        </section>
+
+        <div class="stack">
+          <section class="card">
+            <h2>Quick Note / Text Print</h2>
+            <p class="card-desc">Print a shopping list, parcel code, or quick note straight from phone or desktop.</p>
+            <form id="printTextForm">
+              <div class="field">
+                <label for="textTitle">Heading</label>
+                <input type="text" id="textTitle" value="Quick Note" />
+              </div>
+              <div class="field">
+                <label for="textBody">Content</label>
+                <textarea id="textBody" rows="5" placeholder="Type or paste text to print..."></textarea>
+              </div>
+              <div class="row-actions">
+                <input type="number" id="textCopies" min="1" max="20" value="1" class="input-sm" title="Copies" />
+                <button type="submit" class="btn btn-primary">Print Text</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="card">
+            <h2>Print from Document URL</h2>
+            <p class="card-desc">Fetch and print any accessible PDF or image URL directly.</p>
+            <form id="printUrlForm">
+              <div class="field">
+                <label for="urlInput">Document URL</label>
+                <input type="url" id="urlInput" placeholder="https://example.com/label.pdf" required />
+              </div>
+              <div class="row-actions">
+                <input type="text" id="urlTitle" placeholder="Optional title" />
+                <button type="submit" class="btn btn-secondary">Fetch &amp; Print</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 2: QUEUE & PRINT HISTORY -->
+    <main class="tab-content" id="tab-history">
+      <!-- Live Queue Banner -->
+      <section class="card queue-card hidden" id="activeQueueCard">
+        <div class="card-header">
+          <h2>⚡ Active Queue</h2>
+          <span class="muted-text">Approve held jobs or cancel in-flight jobs</span>
+        </div>
+        <div id="activeQueueList" class="job-list"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>Print History</h2>
+            <p class="card-desc" id="historySummary">All prints from Android, Tailscale, LAN, Web UI &amp; Home Assistant</p>
+          </div>
+          <div class="filters-bar">
+            <input type="search" id="historySearch" placeholder="Search title, host, file..." />
+            <select id="historyStatusFilter">
+              <option value="all">All Statuses</option>
+              <option value="completed">Completed</option>
+              <option value="held">Held</option>
+              <option value="pending">Pending</option>
+              <option value="printing">Printing</option>
+              <option value="canceled">Canceled</option>
+              <option value="failed">Failed</option>
+            </select>
+            <select id="historySourceFilter">
+              <option value="all">All Sources</option>
+              <option value="android_ipp">Android IPP</option>
+              <option value="tailscale_ipp">Tailscale IPP</option>
+              <option value="tailscale_web">Tailscale Web</option>
+              <option value="lan_ipp">LAN IPP</option>
+              <option value="airprint">AirPrint</option>
+              <option value="ha_ingress">HA Ingress</option>
+              <option value="home_assistant">HA Service</option>
+              <option value="web_ui">Web UI</option>
+              <option value="reprint">Reprint</option>
+              <option value="scan_reprint">Scan Print</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="historyList" class="job-list"></div>
+      </section>
+    </main>
+
+    <!-- TAB 3: SCANS & REMOTE AIRSCAN -->
+    <main class="tab-content" id="tab-scans">
+      <section class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>Remote Scan (AirScan / eSCL)</h2>
+            <p class="card-desc">Trigger a scan on the Brother DCP-L2550DN and save straight into your exposed scans folder.</p>
+          </div>
+          <span id="adfBadge" class="status-pill status-unknown">ADF: Unknown</span>
+        </div>
+
+        <form id="triggerScanForm" class="scan-controls">
+          <div class="field">
+            <label for="scanSource">Source</label>
+            <select id="scanSource">
+              <option value="Platen">Flatbed Glass</option>
+              <option value="Feeder">ADF (Multi-Page Feeder)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanColor">Color Mode</label>
+            <select id="scanColor">
+              <option value="RGB24">Color</option>
+              <option value="Grayscale8">Grayscale</option>
+              <option value="BlackAndWhite1">Black &amp; White</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanDpi">Resolution</label>
+            <select id="scanDpi">
+              <option value="150">150 DPI (Fast)</option>
+              <option value="200">200 DPI</option>
+              <option value="300" selected>300 DPI (Crisp)</option>
+              <option value="600">600 DPI (High)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanFormat">Format</label>
+            <select id="scanFormat">
+              <option value="application/pdf">PDF</option>
+              <option value="image/jpeg">JPEG Image</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanPrefix">Filename Prefix</label>
+            <input type="text" id="scanPrefix" value="scan" placeholder="scan" />
+          </div>
+          <div class="field field-btn">
+            <button type="submit" class="btn btn-primary" id="btnTriggerScan">📷 Scan Now</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>Exposed Scans Folder</h2>
+            <p class="card-desc">Directory: <code id="scansDirPath">/share/scans</code></p>
+          </div>
+          <div class="filters-bar">
+            <input type="search" id="scansSearch" placeholder="Filter scans..." />
+            <select id="scansSort">
+              <option value="newest">Newest First</option>
+              <option value="oldest">Oldest First</option>
+              <option value="name">Name (A–Z)</option>
+              <option value="size">Largest First</option>
+            </select>
+            <button id="btnDownloadZip" class="btn btn-secondary btn-sm hidden">⬇ Download ZIP (<span id="zipCount">0</span>)</button>
+          </div>
+        </div>
+
+        <div id="scansGrid" class="scans-grid"></div>
+      </section>
+    </main>
+
+    <!-- TAB 4: CONNECT ANDROID & TAILSCALE -->
+    <main class="tab-content" id="tab-connect">
+      <div class="two-col">
+        <section class="card">
+          <h2>📱 Android Native Printing (Local Wi-Fi)</h2>
+          <p class="card-desc">
+            Automatically discovered by Android's built-in <strong>Default Print Service</strong> (Mopria) and Apple <strong>AirPrint</strong> via mDNS.
+          </p>
+          <div class="info-kv">
+            <span>mDNS Broadcaster</span>
+            <strong id="connMdnsStatus">—</strong>
+          </div>
+          <div class="info-kv">
+            <span>Advertised Printer Name</span>
+            <strong id="connPrinterName">—</strong>
+          </div>
+          <div class="info-kv">
+            <span>LAN IPP URL</span>
+            <div class="copy-field">
+              <code id="connLanIpp">—</code>
+              <button class="btn btn-ghost btn-xs" data-copy="connLanIpp">Copy</button>
+            </div>
+          </div>
+          <ol class="steps-list">
+            <li>On Android, open <strong>Settings → Connected devices → Connection preferences → Printing → Default Print Service</strong> and ensure it is <strong>On</strong>.</li>
+            <li>From any app (Chrome, PDF, Photos, Gmail), tap <strong>Print</strong> and pick <strong id="connPrinterNameInline">Brother DCP-L2550DN (Manager)</strong>.</li>
+            <li>Every print job flows through this manager, appears in Queue &amp; History, and archives automatically.</li>
+          </ol>
+        </section>
+
+        <section class="card">
+          <h2>🚀 Fast Remote Printing over Tailscale</h2>
+          <p class="card-desc">
+            Print natively from Android, laptop, or browser anywhere in the world over Tailscale — no port forwarding required.
+          </p>
+          <div class="info-kv">
+            <span>Detected Tailscale IP</span>
+            <strong id="connTailscaleIp">Not detected on host</strong>
+          </div>
+          <div class="info-kv">
+            <span>Android Manual IP Path (Paste in Default Print Service)</span>
+            <div class="copy-field">
+              <code id="connTailscaleAndroid">—</code>
+              <button class="btn btn-ghost btn-xs" data-copy="connTailscaleAndroid">Copy</button>
+            </div>
+          </div>
+          <div class="info-kv">
+            <span>Direct Fast Web UI / PWA (Tailscale)</span>
+            <div class="copy-field">
+              <code id="connTailscaleWeb">—</code>
+              <button class="btn btn-ghost btn-xs" data-copy="connTailscaleWeb">Copy</button>
+            </div>
+          </div>
+          <div class="info-kv">
+            <span>Windows / macOS / Linux IPP URL</span>
+            <div class="copy-field">
+              <code id="connTailscaleIpp">—</code>
+              <button class="btn btn-ghost btn-xs" data-copy="connTailscaleIpp">Copy</button>
+            </div>
+          </div>
+          <ol class="steps-list">
+            <li>Connect your phone/laptop to your Tailnet.</li>
+            <li>On Android: <strong>Default Print Service → ⋮ → Add printer → Add printer by IP address</strong>, paste the Android Manual IP Path above, and tap <strong>Add</strong>.</li>
+            <li>For 1-second uploads &amp; scans, open the Direct Web UI URL in Chrome and tap <strong>Add to Home screen</strong>.</li>
+          </ol>
+        </section>
+
+        <section class="card">
+          <h2>📥 Brother Physical "Scan to FTP" Button Setup</h2>
+          <p class="card-desc">
+            Walk up to your Brother DCP-L2550DN, load paper, and press <strong>Scan → to FTP</strong> to push scans straight into this manager.
+          </p>
+          <div class="info-kv">
+            <span>Embedded FTP Receiver</span>
+            <strong id="connFtpStatus">—</strong>
+          </div>
+          <div class="info-kv">
+            <span>FTP Host Address</span>
+            <div class="copy-field">
+              <code id="connFtpHost">—</code>
+              <button class="btn btn-ghost btn-xs" data-copy="connFtpHost">Copy</button>
+            </div>
+          </div>
+          <div class="info-kv">
+            <span>FTP Port / Username</span>
+            <strong id="connFtpPortUser">—</strong>
+          </div>
+          <div class="info-kv">
+            <span>Store Directory</span>
+            <code id="connFtpDir">/</code>
+          </div>
+          <p class="muted-text small-note">
+            In Brother Web Admin (<code>http://&lt;printer-ip&gt;</code> → Scan → Scan to FTP Profile), set Host Address, Port, Username, Password (from add-on config), Store Directory <code>/</code>, and enable <strong>Passive Mode</strong>.
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>⚙️ CUPS &amp; Printer Backend</h2>
+          <div class="info-kv">
+            <span>Target Brother Printer URI</span>
+            <code id="connTargetUri">—</code>
+          </div>
+          <div class="info-kv">
+            <span>CUPS Driver Mode</span>
+            <strong id="connCupsMode">—</strong>
+          </div>
+          <div class="info-kv">
+            <span>LAN Direct Web UI</span>
+            <div class="copy-field">
+              <code id="connLanWeb">—</code>
+              <button class="btn btn-ghost btn-xs" data-copy="connLanWeb">Copy</button>
+            </div>
+          </div>
+          <div class="row-actions" style="margin-top: 14px;">
+            <button id="btnResyncCups" class="btn btn-secondary">🔄 Re-sync CUPS Queue (IPP Everywhere)</button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 5: ACTIVITY LOG -->
+    <main class="tab-content" id="tab-activity">
+      <section class="card">
+        <div class="card-header">
+          <h2>Manager Activity Log</h2>
+          <button id="btnReloadActivity" class="btn btn-ghost btn-sm">↻ Reload</button>
+        </div>
+        <div id="activityList" class="activity-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Preview Lightbox Modal -->
+  <div id="previewModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="previewModal"></div>
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3 id="previewTitle">Document Preview</h3>
+        <div class="row-actions">
+          <a id="previewDownloadLink" class="btn btn-secondary btn-sm" download>⬇ Download</a>
+          <button class="btn btn-ghost btn-sm" data-close-modal="previewModal">✕ Close</button>
+        </div>
+      </div>
+      <div id="previewBody" class="modal-body preview-body"></div>
+    </div>
+  </div>
+
+  <!-- Reprint Options Modal -->
+  <div id="reprintModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="reprintModal"></div>
+    <div class="modal-dialog modal-sm">
+      <div class="modal-header">
+        <h3 id="reprintModalTitle">Reprint Document</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="reprintModal">✕</button>
+      </div>
+      <form id="reprintForm" class="modal-body">
+        <input type="hidden" id="reprintTargetType" />
+        <input type="hidden" id="reprintTargetId" />
+        <div class="field">
+          <label for="reprintCopies">Copies</label>
+          <input type="number" id="reprintCopies" min="1" max="99" value="1" />
+        </div>
+        <div class="field">
+          <label for="reprintSides">Duplex</label>
+          <select id="reprintSides">
+            <option value="one-sided">One-Sided</option>
+            <option value="two-sided-long-edge">Two-Sided (Long Edge)</option>
+            <option value="two-sided-short-edge">Two-Sided (Short Edge)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="reprintMedia">Paper Size</label>
+          <select id="reprintMedia">
+            <option value="iso_a4_210x297mm">A4</option>
+            <option value="na_letter_8.5x11in">Letter</option>
+            <option value="na_legal_8.5x14in">Legal</option>
+            <option value="iso_a5_148x210mm">A5</option>
+          </select>
+        </div>
+        <div class="row-actions" style="justify-content:flex-end;margin-top:16px;">
+          <button type="button" class="btn btn-ghost" data-close-modal="reprintModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">🖨️ Print Now</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="./static/app.js"></script>
+</body>
+</html>

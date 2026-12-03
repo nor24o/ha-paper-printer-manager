@@ -1,0 +1,178 @@
+print_file:
+  name: Print File or URL
+  description: Send a local Home Assistant file (/share, /media, /config/www) or HTTP(S) URL to the Brother DCP-L2550DN via Paper Printer Manager.
+  fields:
+    path_or_url:
+      name: File Path or URL
+      description: Local path (e.g. /share/invoice.pdf) or remote URL (https://...).
+      required: true
+      example: "/share/shipping_label.pdf"
+      selector:
+        text:
+    title:
+      name: Job Title
+      description: Optional display title recorded in print history.
+      selector:
+        text:
+    copies:
+      name: Copies
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 99
+    sides:
+      name: Duplex Mode
+      default: one-sided
+      selector:
+        select:
+          options:
+            - one-sided
+            - two-sided-long-edge
+            - two-sided-short-edge
+    media:
+      name: Paper Size
+      default: iso_a4_210x297mm
+      selector:
+        select:
+          options:
+            - iso_a4_210x297mm
+            - na_letter_8.5x11in
+            - na_legal_8.5x14in
+            - iso_a5_148x210mm
+    hold:
+      name: Hold for Approval
+      description: Queue the job in held state instead of printing immediately.
+      selector:
+        boolean:
+
+print_text:
+  name: Print Text Note
+  description: Render plain text (shopping list, reminder, shipping code) into a clean PDF and print it.
+  fields:
+    text:
+      name: Text Content
+      required: true
+      selector:
+        text:
+          multiline: true
+    title:
+      name: Document Title
+      default: Home Assistant Note
+      selector:
+        text:
+    copies:
+      name: Copies
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 99
+    sides:
+      name: Duplex Mode
+      default: one-sided
+      selector:
+        select:
+          options:
+            - one-sided
+            - two-sided-long-edge
+            - two-sided-short-edge
+    hold:
+      name: Hold for Approval
+      selector:
+        boolean:
+
+reprint_job:
+  name: Reprint Archived Job
+  description: Reprint a previous print job from the central manager's archive.
+  fields:
+    job_id:
+      name: Job ID
+      required: true
+      selector:
+        number:
+          min: 1
+          mode: box
+    copies:
+      name: Copies
+      selector:
+        number:
+          min: 1
+          max: 99
+    sides:
+      name: Duplex Mode
+      selector:
+        select:
+          options:
+            - one-sided
+            - two-sided-long-edge
+            - two-sided-short-edge
+
+trigger_scan:
+  name: Trigger Network Scan (AirScan / eSCL)
+  description: Trigger a scan on the Brother DCP-L2550DN and save it into the exposed scans folder.
+  fields:
+    source:
+      name: Input Source
+      default: Platen
+      selector:
+        select:
+          options:
+            - Platen
+            - Feeder
+    dpi:
+      name: Resolution (DPI)
+      default: 300
+      selector:
+        select:
+          options:
+            - "150"
+            - "200"
+            - "300"
+            - "600"
+    color_mode:
+      name: Color Mode
+      default: RGB24
+      selector:
+        select:
+          options:
+            - RGB24
+            - Grayscale8
+            - BlackAndWhite1
+    document_format:
+      name: File Format
+      default: application/pdf
+      selector:
+        select:
+          options:
+            - application/pdf
+            - image/jpeg
+    prefix:
+      name: Filename Prefix
+      default: scan
+      selector:
+        text:
+
+cancel_job:
+  name: Cancel Print Job
+  description: Cancel a pending, held, or printing job by ID.
+  fields:
+    job_id:
+      name: Job ID
+      required: true
+      selector:
+        number:
+          min: 1
+          mode: box
+
+release_job:
+  name: Approve & Release Held Job
+  description: Release a held print job so it prints immediately on the Brother DCP-L2550DN.
+  fields:
+    job_id:
+      name: Job ID
+      required: true
+      selector:
+        number:
+          min: 1
+          mode: box

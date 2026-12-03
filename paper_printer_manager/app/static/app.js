@@ -1,0 +1,832 @@
+(() => {
+  "use strict";
+
+  // Compute Ingress-safe base path (works under /, /api/hassio_ingress/<token>/, Tailscale, LAN)
+  const BASE_PATH = (() => {
+    let p = window.location.pathname || "/";
+    if (p.endsWith("/index.html")) p = p.slice(0, -"index.html".length);
+    if (!p.endsWith("/")) p += "/";
+    return p;
+  })();
+
+  const apiUrl = (path) => `${BASE_PATH}${path.replace(/^\/+/, "")}`;
+
+  const state = {
+    status: null,
+    jobs: [],
+    scans: [],
+    selectedScans: new Set(),
+    activeTab: "print",
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  // ------------------------------------------------------------------
+  // Helpers
+  // ------------------------------------------------------------------
+  function showToast(msg, type = "ok") {
+    const el = document.createElement("div");
+    el.className = `toast ${type === "err" ? "toast-err" : "toast-ok"}`;
+    el.textContent = msg;
+    $("toastContainer").appendChild(el);
+    setTimeout(() => el.remove(), 3800);
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtBytes(bytes) {
+    if (bytes == null) return "—";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return "—";
+    try {
+      const d = new Date(iso);
+      return d.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch {
+      return iso;
+    }
+  }
+
+  const SOURCE_LABELS = {
+    android_ipp: "Android IPP",
+    tailscale_ipp: "Tailscale IPP",
+    tailscale_web: "Tailscale Web",
+    lan_ipp: "LAN IPP",
+    airprint: "AirPrint",
+    ha_ingress: "HA Ingress",
+    home_assistant: "HA Service",
+    web_ui: "Web UI",
+    reprint: "Reprint",
+    scan_reprint: "Scan Print",
+    local_cups: "CUPS",
+  };
+
+  async function apiFetch(path, options = {}) {
+    const resp = await fetch(apiUrl(path), options);
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const err = await resp.json();
+        detail = err.detail || detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    const ct = resp.headers.get("content-type") || "";
+    if (ct.includes("application/json")) return resp.json();
+    return resp;
+  }
+
+  // ------------------------------------------------------------------
+  // Status & Telemetry
+  // ------------------------------------------------------------------
+  async function loadStatus() {
+    try {
+      const data = await apiFetch("api/status");
+      state.status = data;
+      renderStatus(data);
+    } catch (err) {
+      console.error("loadStatus failed:", err);
+    }
+  }
+
+  function renderStatus(data) {
+    const p = data.printer || {};
+    const s = data.stats || {};
+    const conn = data.connection || {};
+    const scanner = data.scanner || {};
+    const scansSum = data.scans_summary || {};
+
+    $("headerPrinterName").textContent = conn.printer_name || "Brother DCP-L2550DN";
+
+    const badge = $("printerStatusBadge");
+    const st = p.online ? (p.state || "idle") : "offline";
+    badge.className = `status-pill status-${st}`;
+    badge.textContent = p.online ? st : "offline";
+
+    const lcd = p.lcd_display || p.state_message || (p.state_reasons || []).join(", ");
+    $("printerLcdText").textContent = lcd ? `• ${lcd}` : "";
+
+    // Queue toggles
+    const pauseBtn = $("btnTogglePause");
+    if (p.queue_paused) {
+      pauseBtn.textContent = "▶ Resume Queue";
+      pauseBtn.classList.add("btn-active-warn");
+    } else {
+      pauseBtn.textContent = "⏸ Pause Queue";
+      pauseBtn.classList.remove("btn-active-warn");
+    }
+
+    const holdBtn = $("btnToggleHold");
+    if (p.hold_new_jobs) {
+      holdBtn.textContent = "✋ Hold New Jobs: ON";
+      holdBtn.classList.add("btn-active-warn");
+    } else {
+      holdBtn.textContent = "✋ Hold New Jobs: Off";
+      holdBtn.classList.remove("btn-active-warn");
+    }
+
+    // Toner & Drum
+    const toner = p.toner_level;
+    $("metricToner").textContent = toner != null ? `${Math.round(toner)}%` : "—";
+    const barToner = $("barToner");
+    barToner.style.width = toner != null ? `${Math.max(2, Math.min(100, toner))}%` : "0%";
+    barToner.classList.toggle("bar-low", toner != null && toner <= 15);
+
+    const drum = p.drum_level;
+    $("metricDrum").textContent = drum != null ? `${Math.round(drum)}%` : "—";
+    const barDrum = $("barDrum");
+    barDrum.style.width = drum != null ? `${Math.max(2, Math.min(100, drum))}%` : "0%";
+    barDrum.classList.toggle("bar-low", drum != null && drum <= 15);
+
+    $("metricActiveJobs").textContent = s.active_jobs ?? 0;
+    $("metricHeldJobs").textContent = `${s.held_jobs ?? 0} held for approval`;
+    $("metricPagesToday").textContent = s.pages_today ?? 0;
+    $("metricLifetimePages").textContent = `Today • Lifetime: ${p.lifetime_pages != null ? p.lifetime_pages.toLocaleString() : "—"}`;
+    $("metricScansCount").textContent = scansSum.count ?? 0;
+    $("metricScannerState").textContent = `Scanner: ${scanner.online ? scanner.state : "Offline"}`;
+
+    const qBadge = $("tabQueueBadge");
+    if ((s.active_jobs ?? 0) > 0) {
+      qBadge.textContent = s.active_jobs;
+      qBadge.classList.remove("hidden");
+    } else {
+      qBadge.classList.add("hidden");
+    }
+    $("tabScansBadge").textContent = scansSum.count ?? 0;
+
+    // ADF badge
+    const adfBadge = $("adfBadge");
+    if (scanner.online) {
+      adfBadge.textContent = scanner.adf_loaded ? "ADF: Paper Loaded" : `Scanner: ${scanner.state}`;
+      adfBadge.className = `status-pill ${scanner.adf_loaded ? "status-printing" : "status-idle"}`;
+    } else {
+      adfBadge.textContent = "Scanner: Offline";
+      adfBadge.className = "status-pill status-offline";
+    }
+
+    // Scans dir label
+    $("scansDirPath").textContent = scansSum.scans_dir || "/share/scans";
+
+    // Connect panel
+    $("connMdnsStatus").textContent = conn.mdns_enabled ? `Active (${conn.mdns_backend})` : "Disabled";
+    $("connPrinterName").textContent = conn.printer_name || "Brother DCP-L2550DN (Manager)";
+    $("connPrinterNameInline").textContent = conn.printer_name || "Brother DCP-L2550DN (Manager)";
+    $("connLanIpp").textContent = conn.lan_ipp_url || "—";
+    $("connLanWeb").textContent = conn.lan_web_url || "Disabled";
+
+    if (conn.tailscale_ip) {
+      $("connTailscaleIp").textContent = conn.tailscale_ip;
+      $("connTailscaleAndroid").textContent = conn.tailscale_android_manual_path || "—";
+      $("connTailscaleWeb").textContent = conn.tailscale_web_url || "—";
+      $("connTailscaleIpp").textContent = conn.tailscale_ipp_url || "—";
+    } else {
+      $("connTailscaleIp").textContent = "Not detected on host (replace <tailscale-ip> with your HA Tailscale IP)";
+      const q = conn.queue_name || "brother_dcp_l2550dn";
+      const cp = conn.cups_port || 631;
+      const wp = conn.web_port || 8099;
+      $("connTailscaleAndroid").textContent = cp === 631 ? `<tailscale-ip>/printers/${q}` : `<tailscale-ip>:${cp}/printers/${q}`;
+      $("connTailscaleWeb").textContent = `http://<tailscale-ip>:${wp}/`;
+      $("connTailscaleIpp").textContent = `ipp://<tailscale-ip>:${cp}/printers/${q}`;
+    }
+
+    const ftp = conn.ftp || {};
+    $("connFtpStatus").textContent = ftp.running ? "Listening" : (ftp.enabled ? `Error: ${ftp.error || "stopped"}` : "Disabled");
+    $("connFtpHost").textContent = ftp.host || conn.lan_ip || "—";
+    $("connFtpPortUser").textContent = `Port ${ftp.port || 2121} • User: ${ftp.username || "scanner"}`;
+    $("connTargetUri").textContent = conn.printer_uri || "—";
+    $("connCupsMode").textContent = p.cups_available ? `Running (${p.cups_driver_mode})` : "Direct IPP Fallback";
+  }
+
+  // ------------------------------------------------------------------
+  // Queue & History
+  // ------------------------------------------------------------------
+  async function loadJobs() {
+    const status = $("historyStatusFilter").value;
+    const source = $("historySourceFilter").value;
+    const search = $("historySearch").value.trim();
+
+    const params = new URLSearchParams({ limit: "150" });
+    if (status && status !== "all") params.set("status", status);
+    if (source && source !== "all") params.set("source", source);
+    if (search) params.set("search", search);
+
+    try {
+      const [allData, activeData] = await Promise.all([
+        apiFetch(`api/jobs?${params.toString()}`),
+        apiFetch("api/jobs?active_only=true&limit=50"),
+      ]);
+      state.jobs = allData.jobs || [];
+      renderActiveQueue(activeData.jobs || []);
+      renderHistory(state.jobs, allData.total || 0);
+    } catch (err) {
+      console.error("loadJobs failed:", err);
+    }
+  }
+
+  function renderJobCard(job, isQueueCard = false) {
+    const srcLabel = SOURCE_LABELS[job.source] || job.source;
+    const duplexTxt = job.sides && job.sides !== "one-sided" ? `• ${job.sides.replace("two-sided-", "Duplex ")}` : "";
+    const pagesTxt = job.pages ? `• ${job.pages} pg` : "";
+    const sizeTxt = job.file_size ? `• ${fmtBytes(job.file_size)}` : "";
+    const hostTxt = job.origin_host ? `• ${escapeHtml(job.origin_host)}` : "";
+    const msgTxt = job.status_message ? `<div class="muted-text" style="font-size:0.76rem;margin-top:3px;">${escapeHtml(job.status_message)}</div>` : "";
+
+    let actions = "";
+    if (job.status === "held") {
+      actions += `<button class="btn btn-success btn-xs" data-job-action="release" data-id="${job.id}">▶ Approve &amp; Print</button>`;
+    } else if (job.status === "pending") {
+      actions += `<button class="btn btn-secondary btn-xs" data-job-action="hold" data-id="${job.id}">⏸ Hold</button>`;
+    }
+    if (["pending", "held", "printing"].includes(job.status)) {
+      actions += `<button class="btn btn-danger btn-xs" data-job-action="cancel" data-id="${job.id}">✕ Cancel</button>`;
+    }
+    if (job.has_archive) {
+      const fmt = (job.document_format || "").toLowerCase();
+      if (fmt.includes("pdf") || fmt.includes("image/jpeg") || fmt.includes("image/png") || fmt.includes("text/")) {
+        actions += `<button class="btn btn-secondary btn-xs" data-job-action="preview" data-id="${job.id}">👁 View</button>`;
+      }
+      actions += `<a class="btn btn-ghost btn-xs" href="${apiUrl(`api/jobs/${job.id}/file?download=1`)}" download>⬇</a>`;
+      if (!isQueueCard) {
+        actions += `<button class="btn btn-primary btn-xs" data-job-action="reprint" data-id="${job.id}">🖨️ Reprint</button>`;
+      }
+    }
+    if (!isQueueCard) {
+      actions += `<button class="btn btn-ghost btn-xs" data-job-action="delete" data-id="${job.id}" title="Delete from history">🗑</button>`;
+    }
+
+    return `
+      <div class="job-item">
+        <div class="job-main">
+          <div class="job-title">#${job.id} — ${escapeHtml(job.title)}</div>
+          <div class="job-meta">
+            <span class="status-pill status-${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
+            <span class="source-chip source-${escapeHtml(job.source)}">${escapeHtml(srcLabel)}</span>
+            <span>${job.copies}× ${duplexTxt} ${pagesTxt} ${sizeTxt} ${hostTxt}</span>
+            <span>• ${fmtTime(job.created_at)}</span>
+          </div>
+          ${msgTxt}
+        </div>
+        <div class="row-actions">${actions}</div>
+      </div>
+    `;
+  }
+
+  function renderActiveQueue(activeJobs) {
+    const card = $("activeQueueCard");
+    if (!activeJobs.length) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+    $("activeQueueList").innerHTML = activeJobs.map((j) => renderJobCard(j, true)).join("");
+  }
+
+  function renderHistory(jobs, total) {
+    $("historySummary").textContent = `Showing ${jobs.length} of ${total} recorded print jobs`;
+    const list = $("historyList");
+    if (!jobs.length) {
+      list.innerHTML = `<div class="empty-state">No print jobs match your filter yet. Upload a file or print from Android!</div>`;
+      return;
+    }
+    list.innerHTML = jobs.map((j) => renderJobCard(j, false)).join("");
+  }
+
+  // ------------------------------------------------------------------
+  // Scans Browser & Remote Scan
+  // ------------------------------------------------------------------
+  async function loadScans() {
+    const search = $("scansSearch").value.trim();
+    const sort = $("scansSort").value;
+    const params = new URLSearchParams({ sort });
+    if (search) params.set("search", search);
+    try {
+      const data = await apiFetch(`api/scans?${params.toString()}`);
+      state.scans = data.scans || [];
+      renderScans(state.scans);
+    } catch (err) {
+      console.error("loadScans failed:", err);
+    }
+  }
+
+  function encodePathSegments(relPath) {
+    return relPath.split("/").map(encodeURIComponent).join("/");
+  }
+
+  function renderScans(scans) {
+    const grid = $("scansGrid");
+    if (!scans.length) {
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No scans found in the configured scans folder yet. Trigger a scan above or press Scan → FTP on your Brother DCP-L2550DN.</div>`;
+      updateZipButton();
+      return;
+    }
+
+    grid.innerHTML = scans
+      .map((s) => {
+        const enc = encodePathSegments(s.rel_path);
+        const checked = state.selectedScans.has(s.rel_path) ? "checked" : "";
+        const thumbHtml = s.has_thumbnail
+          ? `<img src="${apiUrl(`api/scans/thumb/${enc}`)}" alt="${escapeHtml(s.name)}" loading="lazy" onerror="this.outerHTML='<div class=scan-thumb-placeholder>📄</div>'" />`
+          : `<div class="scan-thumb-placeholder">${s.is_pdf ? "📕" : "📄"}</div>`;
+
+        return `
+          <div class="scan-card">
+            <div class="scan-thumb" data-scan-action="preview" data-path="${escapeHtml(s.rel_path)}">
+              <input type="checkbox" class="scan-check" data-scan-select="${escapeHtml(s.rel_path)}" ${checked} />
+              ${thumbHtml}
+            </div>
+            <div class="scan-body">
+              <div class="scan-name" title="${escapeHtml(s.rel_path)}">${escapeHtml(s.name)}</div>
+              <div class="scan-meta">${fmtBytes(s.size)} • ${fmtTime(s.modified_at)}</div>
+              <div class="scan-actions">
+                <button class="btn btn-secondary btn-xs" data-scan-action="preview" data-path="${escapeHtml(s.rel_path)}">👁 View</button>
+                <a class="btn btn-ghost btn-xs" href="${apiUrl(`api/scans/file/${enc}?download=1`)}" download>⬇</a>
+                <button class="btn btn-primary btn-xs" data-scan-action="print" data-path="${escapeHtml(s.rel_path)}">🖨️</button>
+                <button class="btn btn-ghost btn-xs" data-scan-action="rename" data-path="${escapeHtml(s.rel_path)}" title="Rename">✏️</button>
+                <button class="btn btn-danger btn-xs" data-scan-action="delete" data-path="${escapeHtml(s.rel_path)}" title="Delete">🗑</button>
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+    updateZipButton();
+  }
+
+  function updateZipButton() {
+    const count = state.selectedScans.size;
+    $("zipCount").textContent = count;
+    $("btnDownloadZip").classList.toggle("hidden", count === 0);
+  }
+
+  // ------------------------------------------------------------------
+  // Activity Log
+  // ------------------------------------------------------------------
+  async function loadActivity() {
+    try {
+      const data = await apiFetch("api/activity?limit=80");
+      const items = data.activity || [];
+      if (!items.length) {
+        $("activityList").innerHTML = `<div class="empty-state">No activity logged yet.</div>`;
+        return;
+      }
+      $("activityList").innerHTML = items
+        .map(
+          (a) => `
+          <div class="activity-row">
+            <div><span class="source-chip">${escapeHtml(a.category)}</span> ${escapeHtml(a.message)}</div>
+            <span class="muted-text" style="white-space:nowrap;">${fmtTime(a.created_at)}</span>
+          </div>`
+        )
+        .join("");
+    } catch (err) {
+      console.error("loadActivity failed:", err);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Modals (Preview & Reprint)
+  // ------------------------------------------------------------------
+  function openPreview(title, url, downloadUrl, mimeType) {
+    $("previewTitle").textContent = title;
+    $("previewDownloadLink").href = downloadUrl;
+    const body = $("previewBody");
+    const m = (mimeType || "").toLowerCase();
+    if (m.startsWith("image/")) {
+      body.innerHTML = `<img src="${url}" alt="${escapeHtml(title)}" />`;
+    } else {
+      body.innerHTML = `<iframe src="${url}" title="${escapeHtml(title)}"></iframe>`;
+    }
+    $("previewModal").classList.remove("hidden");
+  }
+
+  function openReprintModal(type, idOrPath, title, defaults = {}) {
+    $("reprintTargetType").value = type;
+    $("reprintTargetId").value = idOrPath;
+    $("reprintModalTitle").textContent = `Print: ${title}`;
+    $("reprintCopies").value = defaults.copies || 1;
+    $("reprintSides").value = defaults.sides || "one-sided";
+    $("reprintMedia").value = defaults.media || "iso_a4_210x297mm";
+    $("reprintModal").classList.remove("hidden");
+  }
+
+  function closeModal(id) {
+    $(id).classList.add("hidden");
+    if (id === "previewModal") $("previewBody").innerHTML = "";
+  }
+
+  // ------------------------------------------------------------------
+  // Event Bindings
+  // ------------------------------------------------------------------
+  function bindEvents() {
+    // Tabs
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.tab;
+        state.activeTab = tab;
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".tab-content").forEach((c) => c.classList.toggle("active", c.id === `tab-${tab}`));
+        if (tab === "history") loadJobs();
+        if (tab === "scans") loadScans();
+        if (tab === "activity") loadActivity();
+      });
+    });
+
+    // Modal close buttons
+    document.querySelectorAll("[data-close-modal]").forEach((el) => {
+      el.addEventListener("click", () => closeModal(el.dataset.closeModal));
+    });
+
+    // Copy buttons
+    document.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const text = $(btn.dataset.copy).textContent;
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast("Copied to clipboard!");
+        } catch {
+          showToast("Copy failed — please select manually", "err");
+        }
+      });
+    });
+
+    // Header actions
+    $("btnRefreshAll").addEventListener("click", async () => {
+      try {
+        await apiFetch("api/refresh", { method: "POST" });
+        await Promise.all([loadStatus(), loadJobs(), loadScans()]);
+        showToast("Printer status refreshed");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("btnTogglePause").addEventListener("click", async () => {
+      const currentlyPaused = !!state.status?.printer?.queue_paused;
+      try {
+        await apiFetch(currentlyPaused ? "api/queue/resume" : "api/queue/pause", { method: "POST" });
+        await loadStatus();
+        showToast(currentlyPaused ? "Print queue resumed" : "Print queue paused");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("btnToggleHold").addEventListener("click", async () => {
+      const currentlyHeld = !!state.status?.printer?.hold_new_jobs;
+      try {
+        await apiFetch("api/queue/hold-mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: !currentlyHeld }),
+        });
+        await loadStatus();
+        showToast(!currentlyHeld ? "Incoming jobs will now hold for approval" : "Incoming jobs will print automatically");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("btnResyncCups").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("api/cups/resync", { method: "POST" });
+        await loadStatus();
+        showToast(res.message || "CUPS queue synchronized");
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // Dropzone & file input
+    const dropzone = $("dropzone");
+    const fileInput = $("fileInput");
+    const updateFileLabel = (file) => {
+      if (file) {
+        $("dropzoneTitle").textContent = file.name;
+        $("dropzoneSub").textContent = `${fmtBytes(file.size)} • Ready to send to Brother DCP-L2550DN`;
+      } else {
+        $("dropzoneTitle").textContent = "Tap to choose a file or drag & drop here";
+        $("dropzoneSub").textContent = "Up to 100 MB • Archived automatically for 1-click reprint";
+      }
+    };
+    fileInput.addEventListener("change", () => updateFileLabel(fileInput.files[0]));
+    ["dragenter", "dragover"].forEach((ev) =>
+      dropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        dropzone.classList.add("dragover");
+      })
+    );
+    ["dragleave", "drop"].forEach((ev) =>
+      dropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+      })
+    );
+    dropzone.addEventListener("drop", (e) => {
+      if (e.dataTransfer?.files?.length) {
+        fileInput.files = e.dataTransfer.files;
+        updateFileLabel(e.dataTransfer.files[0]);
+      }
+    });
+
+    // Upload Print form
+    $("printUploadForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const file = fileInput.files[0];
+      if (!file) {
+        showToast("Please select a file first", "err");
+        return;
+      }
+      const btn = $("btnSubmitPrint");
+      btn.disabled = true;
+      btn.textContent = "Sending to printer…";
+      try {
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("title", $("printTitle").value.trim());
+        fd.append("copies", $("printCopies").value);
+        fd.append("sides", $("printSides").value);
+        fd.append("media", $("printMedia").value);
+        fd.append("page_ranges", $("printPageRanges").value.trim());
+        fd.append("orientation", $("printOrientation").value);
+        fd.append("fit_to_page", $("printFitToPage").checked ? "true" : "false");
+        if ($("printHoldJob").checked) fd.append("hold", "true");
+
+        const res = await apiFetch("api/print", { method: "POST", body: fd });
+        showToast(`Queued job #${res.job.id}: ${res.job.title}`);
+        fileInput.value = "";
+        $("printTitle").value = "";
+        updateFileLabel(null);
+        await Promise.all([loadStatus(), loadJobs()]);
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🖨️ Send to Brother DCP-L2550DN";
+      }
+    });
+
+    // Quick Text Print
+    $("printTextForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = $("textBody").value.trim();
+      if (!text) return showToast("Enter some text to print", "err");
+      try {
+        const res = await apiFetch("api/print/text", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: $("textTitle").value.trim() || "Quick Note",
+            text,
+            copies: parseInt($("textCopies").value, 10) || 1,
+          }),
+        });
+        showToast(`Queued text print #${res.job.id}`);
+        $("textBody").value = "";
+        await Promise.all([loadStatus(), loadJobs()]);
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // Print from URL
+    $("printUrlForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const url = $("urlInput").value.trim();
+      if (!url) return;
+      try {
+        const res = await apiFetch("api/print/url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url, title: $("urlTitle").value.trim() || null }),
+        });
+        showToast(`Queued URL print #${res.job.id}`);
+        $("urlInput").value = "";
+        $("urlTitle").value = "";
+        await Promise.all([loadStatus(), loadJobs()]);
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // History filters
+    $("historySearch").addEventListener("input", loadJobs);
+    $("historyStatusFilter").addEventListener("change", loadJobs);
+    $("historySourceFilter").addEventListener("change", loadJobs);
+
+    // Delegated job actions (queue + history)
+    ["activeQueueList", "historyList"].forEach((listId) => {
+      $(listId).addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-job-action]");
+        if (!btn) return;
+        const action = btn.dataset.jobAction;
+        const id = parseInt(btn.dataset.id, 10);
+        const job = state.jobs.find((j) => j.id === id);
+
+        try {
+          if (action === "preview") {
+            openPreview(
+              job?.title || `Job #${id}`,
+              apiUrl(`api/jobs/${id}/file`),
+              apiUrl(`api/jobs/${id}/file?download=1`),
+              job?.document_format || "application/pdf"
+            );
+            return;
+          }
+          if (action === "reprint") {
+            openReprintModal("job", String(id), job?.title || `Job #${id}`, job || {});
+            return;
+          }
+          if (action === "delete") {
+            if (!confirm(`Delete print history entry #${id}?`)) return;
+            await apiFetch(`api/jobs/${id}`, { method: "DELETE" });
+            showToast(`Deleted job #${id}`);
+          } else {
+            await apiFetch(`api/jobs/${id}/${action}`, { method: "POST" });
+            showToast(`Job #${id}: ${action} completed`);
+          }
+          await Promise.all([loadStatus(), loadJobs()]);
+        } catch (err) {
+          showToast(err.message, "err");
+        }
+      });
+    });
+
+    // Reprint modal submit
+    $("reprintForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const type = $("reprintTargetType").value;
+      const target = $("reprintTargetId").value;
+      const payload = {
+        copies: parseInt($("reprintCopies").value, 10) || 1,
+        sides: $("reprintSides").value,
+        media: $("reprintMedia").value,
+      };
+      try {
+        if (type === "job") {
+          const res = await apiFetch(`api/jobs/${target}/reprint`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          showToast(`Reprint queued (#${res.job.id})`);
+        } else {
+          const res = await apiFetch("api/scans/print", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ rel_path: target, ...payload }),
+          });
+          showToast(`Scan sent to printer (#${res.job.id})`);
+        }
+        closeModal("reprintModal");
+        await Promise.all([loadStatus(), loadJobs()]);
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    // Trigger remote AirScan / eSCL scan
+    $("triggerScanForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("btnTriggerScan");
+      btn.disabled = true;
+      btn.textContent = "Scanning…";
+      try {
+        const res = await apiFetch("api/scans/trigger", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source: $("scanSource").value,
+            color_mode: $("scanColor").value,
+            dpi: parseInt($("scanDpi").value, 10),
+            document_format: $("scanFormat").value,
+            prefix: $("scanPrefix").value.trim() || "scan",
+          }),
+        });
+        showToast(`Scan saved: ${res.scan.primary_file} (${res.scan.pages} pg)`);
+        await Promise.all([loadStatus(), loadScans()]);
+      } catch (err) {
+        showToast(err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "📷 Scan Now";
+      }
+    });
+
+    // Scans filters & multi-select
+    $("scansSearch").addEventListener("input", loadScans);
+    $("scansSort").addEventListener("change", loadScans);
+
+    $("scansGrid").addEventListener("change", (e) => {
+      const cb = e.target.closest("[data-scan-select]");
+      if (!cb) return;
+      const rp = cb.dataset.scanSelect;
+      if (cb.checked) state.selectedScans.add(rp);
+      else state.selectedScans.delete(rp);
+      updateZipButton();
+    });
+
+    $("scansGrid").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-scan-select]")) return;
+      const btn = e.target.closest("[data-scan-action]");
+      if (!btn) return;
+      const action = btn.dataset.scanAction;
+      const rp = btn.dataset.path;
+      const item = state.scans.find((s) => s.rel_path === rp);
+      const enc = encodePathSegments(rp);
+
+      try {
+        if (action === "preview") {
+          openPreview(
+            item?.name || rp,
+            apiUrl(`api/scans/file/${enc}`),
+            apiUrl(`api/scans/file/${enc}?download=1`),
+            item?.mime_type || "application/pdf"
+          );
+          return;
+        }
+        if (action === "print") {
+          openReprintModal("scan", rp, item?.name || rp, { copies: 1, sides: "one-sided" });
+          return;
+        }
+        if (action === "rename") {
+          const nextName = prompt("Enter new filename:", item?.name || rp);
+          if (!nextName || nextName.trim() === item?.name) return;
+          await apiFetch("api/scans/rename", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ rel_path: rp, new_name: nextName.trim() }),
+          });
+          showToast("Scan renamed");
+          await loadScans();
+          return;
+        }
+        if (action === "delete") {
+          if (!confirm(`Permanently delete '${item?.name || rp}'?`)) return;
+          await apiFetch(`api/scans/file/${enc}`, { method: "DELETE" });
+          state.selectedScans.delete(rp);
+          showToast("Scan deleted");
+          await Promise.all([loadStatus(), loadScans()]);
+        }
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("btnDownloadZip").addEventListener("click", async () => {
+      const paths = Array.from(state.selectedScans);
+      if (!paths.length) return;
+      try {
+        const resp = await apiFetch("api/scans/zip", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rel_paths: paths }),
+        });
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "scans_bundle.zip";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    });
+
+    $("btnReloadActivity").addEventListener("click", loadActivity);
+  }
+
+  // ------------------------------------------------------------------
+  // Init & Periodic Refresh
+  // ------------------------------------------------------------------
+  async function init() {
+    bindEvents();
+    await Promise.all([loadStatus(), loadJobs(), loadScans()]);
+    setInterval(() => {
+      loadStatus();
+      if (state.activeTab === "history") loadJobs();
+      if (state.activeTab === "scans") loadScans();
+    }, 6000);
+  }
+
+  init();
+})();

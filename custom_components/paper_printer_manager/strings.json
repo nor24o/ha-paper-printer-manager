@@ -1,0 +1,32 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Paper Printer Manager",
+        "description": "Enter the URL of your Paper Printer Manager Home Assistant Add-on or Docker container.",
+        "data": {
+          "base_url": "Manager Base URL",
+          "api_token": "API Token (optional)",
+          "scan_interval": "Poll Interval (seconds)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to Paper Printer Manager. Check the URL and ensure the add-on is running."
+    },
+    "abort": {
+      "already_configured": "This Paper Printer Manager instance is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Paper Printer Manager Options",
+        "data": {
+          "api_token": "API Token (optional)",
+          "scan_interval": "Poll Interval (seconds)"
+        }
+      }
+    }
+  }
+}

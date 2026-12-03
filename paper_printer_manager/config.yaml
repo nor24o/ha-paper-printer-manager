@@ -1,0 +1,76 @@
+name: "Paper Printer Manager"
+version: "1.0.0"
+slug: "paper_printer_manager"
+description: "Central Print & Scan Manager for Brother DCP-L2550DN with native Android/Mopria/AirPrint discovery, Tailscale remote printing, job history/archival, and exposed scans browser."
+url: "https://github.com/nor24o/ha-paper-printer-manager"
+arch:
+  - aarch64
+  - amd64
+  - armv7
+init: false
+startup: application
+boot: auto
+host_network: true
+ingress: true
+ingress_port: 0
+panel_icon: "mdi:printer"
+panel_title: "Print Manager"
+hassio_api: true
+homeassistant_api: true
+map:
+  - share:rw
+  - media:rw
+options:
+  printer_host: "192.168.1.50"
+  printer_uri: ""
+  printer_name: "Brother DCP-L2550DN (Manager)"
+  queue_name: "brother_dcp_l2550dn"
+  printer_location: "Home Office"
+  web_port: 8099
+  cups_port: 631
+  enable_mdns: true
+  snmp_enabled: true
+  snmp_community: "public"
+  escl_enabled: true
+  escl_scheme: "http"
+  escl_port: 80
+  scans_dir: "/share/scans"
+  ftp_enabled: true
+  ftp_port: 2121
+  ftp_username: "scanner"
+  ftp_password: "scanpass"
+  ftp_passive_ports: "30000-30020"
+  archive_enabled: true
+  archive_max_jobs: 250
+  archive_max_mb: 500
+  hold_new_jobs_by_default: false
+  poll_interval_seconds: 15
+  api_token: ""
+  log_level: "info"
+schema:
+  printer_host: str
+  printer_uri: str?
+  printer_name: str
+  queue_name: "match(^[a-zA-Z0-9_-]+$)"
+  printer_location: str
+  web_port: "int(0,65535)"
+  cups_port: "int(1,65535)"
+  enable_mdns: bool
+  snmp_enabled: bool
+  snmp_community: str
+  escl_enabled: bool
+  escl_scheme: "list(http|https)"
+  escl_port: "int(1,65535)"
+  scans_dir: str
+  ftp_enabled: bool
+  ftp_port: "int(1,65535)"
+  ftp_username: str
+  ftp_password: password
+  ftp_passive_ports: str
+  archive_enabled: bool
+  archive_max_jobs: "int(10,5000)"
+  archive_max_mb: "int(50,10000)"
+  hold_new_jobs_by_default: bool
+  poll_interval_seconds: "int(5,300)"
+  api_token: password?
+  log_level: "list(debug|info|warning|error)"

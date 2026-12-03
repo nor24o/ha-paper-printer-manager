@@ -1,0 +1,42 @@
+services:
+  paper-printer-manager:
+    build:
+      context: ./paper_printer_manager
+      dockerfile: Dockerfile
+    container_name: paper_printer_manager
+    restart: unless-stopped
+    # Host network is required for Android Default Print Service / Mopria / AirPrint mDNS auto-discovery
+    # and for direct Tailscale IP access without double-NAT.
+    network_mode: host
+    environment:
+      PRINTER_HOST: "192.168.1.50"
+      # Optional override: ipp://192.168.1.50:631/ipp/print or socket://192.168.1.50:9100
+      PRINTER_URI: ""
+      PRINTER_NAME: "Brother DCP-L2550DN (Manager)"
+      QUEUE_NAME: "brother_dcp_l2550dn"
+      PRINTER_LOCATION: "Home Office"
+      WEB_PORT: "8099"
+      CUPS_PORT: "631"
+      ENABLE_MDNS: "true"
+      SNMP_ENABLED: "true"
+      SNMP_COMMUNITY: "public"
+      ESCL_ENABLED: "true"
+      ESCL_SCHEME: "http"
+      ESCL_PORT: "80"
+      SCANS_DIR: "/scans"
+      DATA_DIR: "/data"
+      FTP_ENABLED: "true"
+      FTP_PORT: "2121"
+      FTP_USERNAME: "scanner"
+      FTP_PASSWORD: "scanpass"
+      FTP_PASSIVE_PORTS: "30000-30020"
+      ARCHIVE_ENABLED: "true"
+      ARCHIVE_MAX_JOBS: "250"
+      ARCHIVE_MAX_MB: "500"
+      HOLD_NEW_JOBS_BY_DEFAULT: "false"
+      POLL_INTERVAL_SECONDS: "15"
+      API_TOKEN: ""
+      LOG_LEVEL: "info"
+    volumes:
+      - ./data:/data
+      - ./scans:/scans
