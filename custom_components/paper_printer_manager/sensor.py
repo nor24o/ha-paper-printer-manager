@@ -60,14 +60,33 @@ SENSORS: tuple[PaperPrinterSensorDescription, ...] = (
         key="printer_status",
         name="Printer Status",
         icon="mdi:printer",
-        value_fn=lambda d: d.get("state", "unknown"),
+        value_fn=lambda d: (
+            d.get("current_operation")
+            if d.get("current_operation") in ("copying", "scanning", "attention_required", "warming_up")
+            else d.get("state", "unknown")
+        ),
         attrs_fn=lambda d, _: {
+            "current_operation": d.get("current_operation", "unknown"),
+            "last_device_operation": d.get("last_device_operation", ""),
             "state_reasons": d.get("state_reasons", []),
             "state_message": d.get("state_message", ""),
             "lcd_display": d.get("lcd_display", ""),
+            "duplex_pages": d.get("duplex_pages"),
+            "device_scans_total": d.get("device_scans_total"),
             "lan_ipp_url": d.get("lan_ipp_url"),
             "tailscale_ipp_url": d.get("tailscale_ipp_url"),
             "tailscale_web_url": d.get("tailscale_web_url"),
+        },
+    ),
+    PaperPrinterSensorDescription(
+        key="last_device_operation",
+        name="Last Device Operation",
+        icon="mdi:printer-eye",
+        value_fn=lambda d: d.get("last_device_operation") or "Idle",
+        attrs_fn=lambda d, _: {
+            "current_operation": d.get("current_operation", "unknown"),
+            "lcd_display": d.get("lcd_display", ""),
+            "device_scans_total": d.get("device_scans_total"),
         },
     ),
     PaperPrinterSensorDescription(

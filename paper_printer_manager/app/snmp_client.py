@@ -18,6 +18,9 @@ OID_HR_DEVICE_DESCR = "1.3.6.1.2.1.25.3.2.1.3.1"
 OID_LIFETIME_PAGES = "1.3.6.1.2.1.43.10.2.1.4.1.1"
 OID_LCD_DISPLAY = "1.3.6.1.2.1.43.16.5.1.2.1.1"
 OID_BROTHER_MAINTENANCE = "1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.8.0"
+OID_BROTHER_COUNTERS = "1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.10.0"
+OID_BROTHER_SCAN_ADF = "1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.54.2.2.1.3.1"
+OID_BROTHER_SCAN_FLATBED = "1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.54.2.2.1.3.2"
 
 SUPPLY_INDEXES = (1, 2, 3, 4, 5, 6)
 OID_SUPPLY_DESC_BASE = "1.3.6.1.2.1.43.11.1.1.6.1"
@@ -229,6 +232,29 @@ def parse_brother_maintenance_tlv(raw: bytes) -> dict[str, Any]:
     return parsed
 
 
+def parse_brother_counters_tlv(raw: bytes) -> dict[str, int]:
+    """Decode Brother brInfoCounter (1.3.6.1.4.1.2435.2.3.9.4.2.1.5.5.10.0) 7-byte TLV page counters."""
+    parsed: dict[str, int] = {}
+    tag_map = {
+        0x00: "total_pages",
+        0x01: "bw_pages",
+        0x02: "color_pages",
+        0x06: "duplex_pages",
+    }
+    i = 0
+    n = len(raw)
+    while i <= n - 7:
+        ident = raw[i]
+        if raw[i + 1 : i + 3] == b"\x01\x04":
+            val = int.from_bytes(raw[i + 3 : i + 7], "big")
+            if ident in tag_map and tag_map[ident] not in parsed:
+                parsed[tag_map[ident]] = val
+            i += 7
+        else:
+            i += 1
+    return parsed
+
+
 class _SnmpProtocol(asyncio.DatagramProtocol):
     def __init__(self, future: asyncio.Future[bytes]) -> None:
         self.future = future
@@ -275,6 +301,9 @@ async def poll_printer_snmp(host: str, community: str = "public", timeout: float
         OID_LIFETIME_PAGES,
         OID_LCD_DISPLAY,
         OID_BROTHER_MAINTENANCE,
+        OID_BROTHER_COUNTERS,
+        OID_BROTHER_SCAN_ADF,
+        OID_BROTHER_SCAN_FLATBED,
     ]
     supply_oids: list[str] = []
     for idx in SUPPLY_INDEXES:
@@ -296,12 +325,29 @@ async def poll_printer_snmp(host: str, community: str = "public", timeout: float
     sys_descr = _safe_text(data.get(OID_SYS_DESCR))
     hr_descr = _safe_text(data.get(OID_HR_DEVICE_DESCR))
 
+    # Parse Brother proprietary counters TLV (total / bw / color / duplex) + scan counters if supported
+    counters_raw = data.get(OID_BROTHER_COUNTERS)
+    brother_counters = parse_brother_counters_tlv(counters_raw) if isinstance(counters_raw, bytes) and len(counters_raw) >= 7 else {}
+
+    scan_adf = data.get(OID_BROTHER_SCAN_ADF)
+    scan_flatbed = data.get(OID_BROTHER_SCAN_FLATBED)
+    scan_parts = [v for v in (scan_adf, scan_flatbed) if isinstance(v, int) and v >= 0]
+    device_scans_total = sum(scan_parts) if scan_parts else None
+
+    lifetime = int(data[OID_LIFETIME_PAGES]) if isinstance(data.get(OID_LIFETIME_PAGES), int) else brother_counters.get("total_pages")
+
     result: dict[str, Any] = {
         "snmp_ok": True,
         "sys_descr": sys_descr,
         "device_descr": hr_descr,
         "uptime_seconds": int(data[OID_SYS_UPTIME]) // 100 if isinstance(data.get(OID_SYS_UPTIME), int) else None,
-        "lifetime_pages": int(data[OID_LIFETIME_PAGES]) if isinstance(data.get(OID_LIFETIME_PAGES), int) else None,
+        "lifetime_pages": lifetime,
+        "bw_pages": brother_counters.get("bw_pages"),
+        "color_pages": brother_counters.get("color_pages"),
+        "duplex_pages": brother_counters.get("duplex_pages"),
+        "device_scans_total": device_scans_total,
+        "scan_adf_count": scan_adf if isinstance(scan_adf, int) and scan_adf >= 0 else None,
+        "scan_flatbed_count": scan_flatbed if isinstance(scan_flatbed, int) and scan_flatbed >= 0 else None,
         "lcd_display": _safe_text(data.get(OID_LCD_DISPLAY)),
         "toner_level": None,
         "drum_level": None,

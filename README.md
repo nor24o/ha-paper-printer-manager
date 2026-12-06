@@ -23,7 +23,7 @@ Works with **Brother, HP, Canon, Epson, Xerox, Kyocera, Ricoh, Samsung**, and vi
   - Embedded directly in your Home Assistant sidebar (**Print Manager**) via Ingress.
   - Serves a fast frosted-glass **PWA** directly on port `8099` (`http://<tailscale-ip>:8099/`).
   - Print natively from Android, Windows, macOS, or Linux over **Tailscale** via `<tailscale-ip>/printers/<queue_name>`.
-- **Queue Control, History & File Archival:** Full SQLite print log (title, printer, source device/IP, pages, copies, duplex, status), **Pause/Resume Queue**, optional **Hold-for-Approval** mode, inline PDF/image preview, and **1-click Reprint** (including cross-printer reprint to another printer).
+- **Queue Control, History, On-Device Tracking & File Archival:** Full SQLite print log (title, printer, source device/IP, pages, copies, duplex, status), **Pause/Resume Queue**, optional **Hold-for-Approval** mode, inline PDF/image preview, and **1-click Reprint** (including cross-printer reprinting). Even operations performed **directly on the physical printer** (keypad **Copy**, **Scan**, test pages, USB or direct LAN prints bypassing CUPS, cover open/paper alerts) are automatically detected via hardware SNMP page/scan counter deltas, LCD text, and physical IPP job peeking — updating Print History, Today's Pages, Activity, and Home Assistant sensors in real time (with 3-second adaptive fast polling while active).
 - **Unified Scans Hub (Local Folder OR External FTP/FTPS Server):**
   - **`local` mode:** Exposes `/share/scans` or `/media/scans` + optional embedded FTP receiver (port `2121`) for a printer's physical **Scan → to FTP** button.
   - **`remote_ftp` mode:** Connects directly as an **FTP / FTPS client** to an external server IP (NAS, Windows/Linux server, etc.) to browse, thumbnail, preview, ZIP-download, rename, delete, print, and upload AirScan/eSCL scans.
@@ -82,12 +82,12 @@ Copy `custom_components/paper_printer_manager/` into your Home Assistant `config
 
 | Category | Provided by the HACS Integration |
 | --- | --- |
-| **Sensors (10)** | Printer Status, Primary Toner/Ink % *(all CMYK/drum supplies in attributes)*, Drum Unit Life %, Lifetime Pages, Active Print Queue, Total Print Jobs, Pages Printed Today, Last Print Job *(source, pages, host, status)*, Scans Count, Latest Scan *(direct view & download URLs)* |
+| **Sensors (11)** | Printer Status *(live state/operation)*, Last Device Operation *(physical Copy/Scan/Direct Print/Alert)*, Primary Toner/Ink % *(all CMYK/drum supplies in attributes)*, Drum Unit Life %, Lifetime Pages, Active Print Queue, Total Print Jobs, Pages Printed Today, Last Print Job *(source, pages, host, status)*, Scans Count, Latest Scan *(direct view & download URLs)* |
 | **Binary Sensors (3)** | Printer Online, Printer Problem *(jam / out of paper / cover open / offline)*, ADF Paper Loaded |
 | **Switches (2)** | Pause Print Queue, Hold Jobs for Approval |
 | **Buttons (3)** | Scan Flatbed (PDF), Scan ADF Multi-Page (PDF), Refresh Printer Status |
 | **Services (6)** | `paper_printer_manager.print_file` (local HA path or URL), `print_text`, `reprint_job`, `trigger_scan`, `cancel_job`, `release_job` |
-| **HA Events** | `paper_printer_manager_scan_received`, `paper_printer_manager_print_submitted`, `paper_printer_manager_print_captured`, `paper_printer_manager_print_completed` |
+| **HA Events** | `paper_printer_manager_device_operation`, `paper_printer_manager_scan_received`, `paper_printer_manager_print_submitted`, `paper_printer_manager_print_captured`, `paper_printer_manager_print_completed` |
 
 ### Automation Examples
 

@@ -149,6 +149,7 @@ class ManagerContext:
             self.db,
             event_callback=self.on_event,
             start_mdns=start_background,
+            on_device_scan=self.on_device_scan_detected,
         )
         if cfg.use_remote_ftp_scans:
             self.scans: ScansManager | RemoteFtpScansManager = RemoteFtpScansManager(
@@ -183,6 +184,20 @@ class ManagerContext:
     async def on_ftp_scan_received(self, rel_path: str) -> None:
         await self.db.log_activity("scan", f"Received scan via FTP: {rel_path}", {"rel_path": rel_path})
         await self.ha.fire_event("scan_received", {"rel_path": rel_path, "via": "ftp"})
+
+    async def on_device_scan_detected(self) -> None:
+        """Immediately check Local/Remote FTP scans storage when the physical device finishes a scan."""
+        try:
+            new_items = await asyncio.to_thread(self.scans.detect_new_scans)
+            for item in new_items:
+                await self.db.log_activity(
+                    "scan",
+                    f"New scan synced after on-device scan: {item['rel_path']}",
+                    {"rel_path": item["rel_path"], "size": item["size"]},
+                )
+                await self.ha.fire_event("scan_received", item)
+        except Exception as exc:
+            logger.debug("Immediate post-device-scan refresh failed: %s", exc)
 
     async def startup(self) -> None:
         self.cfg.ensure_directories()
@@ -239,8 +254,9 @@ class ManagerContext:
                 await self.fleet.poll_all_hardware()
             except Exception as exc:
                 logger.debug("Hardware poll error: %s", exc)
+            delay = 3.0 if self.fleet.any_wants_fast_poll else float(self.cfg.poll_interval_seconds)
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=self.cfg.poll_interval_seconds)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 pass
 
@@ -526,6 +542,8 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             "online": bool(hw.get("online")),
             "problem": bool(hw.get("problem")),
             "state": hw.get("state", "unknown"),
+            "current_operation": hw.get("current_operation", "unknown"),
+            "last_device_operation": hw.get("last_device_operation", ""),
             "state_reasons": hw.get("state_reasons", []),
             "state_message": hw.get("state_message", ""),
             "lcd_display": hw.get("lcd_display", ""),
@@ -537,6 +555,8 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
             "supports_color": bool(hw.get("supports_color")),
             "supports_duplex": bool(hw.get("supports_duplex", True)),
             "lifetime_pages": hw.get("lifetime_pages"),
+            "duplex_pages": hw.get("duplex_pages"),
+            "device_scans_total": hw.get("device_scans_total"),
             "queue_paused": mp.cups.queue_paused,
             "hold_new_jobs": mp.cups.hold_new_jobs,
             "active_jobs": stats["active_jobs"],
@@ -852,6 +872,7 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
                 paper_size=body.paper_size,
                 prefix=body.prefix,
             )
+            mp.cups.credit_managed_scan(result.get("pages", 1))
             await asyncio.to_thread(ctx.scans.detect_new_scans)
             await ctx.db.log_activity(
                 "scan",

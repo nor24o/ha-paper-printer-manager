@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import textwrap
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -273,6 +274,39 @@ def prepare_printable_document(
     return raw_bytes, ext, mime, None
 
 
+def infer_device_operation(
+    *,
+    online: bool,
+    state: str,
+    lcd_display: str,
+    reasons: list[str],
+    scanner_processing: bool = False,
+) -> str:
+    """Classify the real-time physical operation occurring on the device."""
+    if not online:
+        return "offline"
+    lcd = (lcd_display or "").strip().lower()
+    reasons_l = " ".join(reasons).lower()
+
+    if any(k in lcd for k in ("copy", "copie")):
+        return "copying"
+    if scanner_processing or any(k in lcd for k in ("scan", "ftp", "cifs", "email")):
+        return "scanning"
+    if any(k in lcd for k in ("jam", "no paper", "cover", "error", "fault", "replace", "empty", "open")) or any(
+        k in reasons_l for k in ("jam", "empty", "open", "error", "fault", "stopped")
+    ):
+        return "attention_required"
+    if any(k in lcd for k in ("warm", "cool", "calibrat", "clean", "wait", "init")):
+        return "warming_up"
+    if state == "printing" or any(k in lcd for k in ("print", "receiv", "data", "pc print")):
+        return "printing"
+    if state == "paused":
+        return "paused"
+    if state == "sleep" or "sleep" in lcd:
+        return "sleep"
+    return "idle"
+
+
 class CupsPrintManager:
     """Orchestrates CUPS queue management, Brother hardware polling, job sync, and archival."""
 
@@ -283,12 +317,14 @@ class CupsPrintManager:
         event_callback: Callable[[str, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
         *,
         printer_id: int | None = None,
+        on_device_scan: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         self.cfg = cfg
         self.db = db
         self.printer_id = printer_id
         self.ipp = IppClient(timeout=8.0)
         self.event_callback = event_callback
+        self.on_device_scan = on_device_scan
 
         self.cups_available: bool = False
         self.cups_driver_mode: str = "uninitialized"
@@ -296,6 +332,19 @@ class CupsPrintManager:
         self._last_mdns_sig: tuple[Any, ...] | None = None
         self.queue_paused: bool = False
         self.hold_new_jobs: bool = cfg.hold_new_jobs_by_default
+
+        # On-device hardware operation & counter reconciliation state
+        self._baseline_lifetime_pages: int | None = None
+        self._baseline_device_scans: int | None = None
+        self._managed_pages_credit: int = 0
+        self._managed_scans_credit: int = 0
+        self._recent_device_hint: tuple[str, str, float] | None = None  # (kind, label, monotonic_ts)
+        self._recent_external_job: tuple[str, str, float] | None = None  # (title, user, monotonic_ts)
+        self._last_operation: str = "unknown"
+        self._last_lcd_logged: str = ""
+        self.last_device_operation: str = ""
+        self._fast_poll_until: float = 0.0
+
         self.hardware_status: dict[str, Any] = {
             "online": False,
             "state": "unknown",
@@ -303,10 +352,14 @@ class CupsPrintManager:
             "state_message": "Not polled yet",
             "make_and_model": cfg.printer_name or "Network Printer",
             "lcd_display": "",
+            "current_operation": "offline",
+            "last_device_operation": "",
             "toner_level": None,
             "drum_level": None,
             "drum_remaining_pages": None,
             "lifetime_pages": None,
+            "duplex_pages": None,
+            "device_scans_total": None,
             "uptime_seconds": None,
             "accepting_jobs": False,
             "supports_color": cfg.printer_color_mode == "color",
@@ -324,6 +377,13 @@ class CupsPrintManager:
             "last_polled_at": None,
         }
         self._sync_lock = asyncio.Lock()
+
+    @property
+    def wants_fast_poll(self) -> bool:
+        return time.monotonic() < self._fast_poll_until
+
+    def credit_managed_scan(self, pages: int = 1) -> None:
+        self._managed_scans_credit += max(1, int(pages))
 
     @property
     def active_ipp_url(self) -> str:
@@ -347,6 +407,12 @@ class CupsPrintManager:
             if rec:
                 self.queue_paused = bool(rec.get("queue_paused"))
                 self.hold_new_jobs = bool(rec.get("hold_new_jobs"))
+                if rec.get("last_lifetime_pages") is not None:
+                    self._baseline_lifetime_pages = int(rec["last_lifetime_pages"])
+                if rec.get("last_device_scans") is not None:
+                    self._baseline_device_scans = int(rec["last_device_scans"])
+                self.last_device_operation = str(rec.get("last_device_operation") or "")
+                self.hardware_status["last_device_operation"] = self.last_device_operation
         else:
             saved_paused = await self.db.get_setting("queue_paused", False)
             saved_hold = await self.db.get_setting("hold_new_jobs", self.cfg.hold_new_jobs_by_default)
@@ -521,8 +587,8 @@ class CupsPrintManager:
     # ------------------------------------------------------------------
     # Hardware Telemetry Polling (Universal IPP + SNMP)
     # ------------------------------------------------------------------
-    async def poll_hardware(self) -> dict[str, Any]:
-        """Poll any IPP / SNMP network printer and merge supplies, status, and capabilities."""
+    async def poll_hardware(self, *, scanner_processing: bool = False) -> dict[str, Any]:
+        """Poll any IPP / SNMP network printer, merge telemetry, and reconcile on-device operations."""
         ipp_data: dict[str, Any] | None = None
         snmp_data: dict[str, Any] | None = None
 
@@ -642,6 +708,79 @@ class CupsPrintManager:
         if snmp_data is not None:
             protocols.append("SNMP")
 
+        current_operation = infer_device_operation(
+            online=online,
+            state=state,
+            lcd_display=lcd_display,
+            reasons=reasons,
+            scanner_processing=scanner_processing,
+        )
+
+        # Keep fast polling active whenever the device is actively copying/scanning/printing/alerting
+        now_mono = time.monotonic()
+        if current_operation in ("copying", "scanning", "printing", "warming_up", "attention_required"):
+            self._fast_poll_until = max(self._fast_poll_until, now_mono + 30.0)
+
+        # Record live operation hints (used to label counter deltas accurately)
+        if current_operation == "copying":
+            self._recent_device_hint = ("copy", lcd_display or "Copying", now_mono)
+        elif current_operation == "scanning":
+            self._recent_device_hint = ("scan", lcd_display or "Scanning", now_mono)
+
+        # Check if any managed job is currently in-flight on this printer
+        in_flight_jobs, _ = await self.db.list_jobs(printer_id=self.printer_id, active_only=True, limit=20)
+        has_managed_printing = any(j["status"] in ("pending", "printing") for j in in_flight_jobs)
+
+        # Peek physical printer's own IPP active jobs if printer is printing without a managed CUPS job
+        if (
+            ipp_data is not None
+            and not has_managed_printing
+            and (state == "printing" or int(ipp_data.get("queued_job_count") or 0) > 0)
+        ):
+            try:
+                ext_jobs = await self.ipp.get_jobs(self.active_ipp_url, which_jobs="not-completed", limit=5)
+                if ext_jobs:
+                    first = ext_jobs[0]
+                    ext_title = str(first.get("job-name") or "").strip()
+                    ext_user = str(first.get("job-originating-user-name") or "device").strip()
+                    if ext_title:
+                        self._recent_external_job = (ext_title, ext_user, now_mono)
+            except Exception:
+                pass
+
+        # Track meaningful on-device state / LCD transitions
+        prev_op = self._last_operation
+        self._last_operation = current_operation
+        if prev_op != "unknown" and current_operation != prev_op:
+            if current_operation in ("copying", "scanning", "attention_required"):
+                label_map = {
+                    "copying": f"Copying on device{f' ({lcd_display})' if lcd_display else ''}",
+                    "scanning": f"Scanning on device{f' ({lcd_display})' if lcd_display else ''}",
+                    "attention_required": f"Printer alert: {lcd_display or ', '.join(reasons) or 'Attention required'}",
+                }
+                op_msg = label_map[current_operation]
+                await self._record_device_operation(op_msg, current_operation, lcd_display=lcd_display)
+            elif prev_op == "scanning" and current_operation in ("idle", "sleep"):
+                # Scan finished on the physical panel -> immediately refresh Local / Remote FTP scans!
+                if self.on_device_scan:
+                    try:
+                        await self.on_device_scan()
+                    except Exception:
+                        pass
+
+        # Reconcile hardware lifetime page counter (catches physical Copy, Test Page, USB & direct LAN prints!)
+        if lifetime_pages is not None:
+            await self._reconcile_lifetime_pages(
+                int(lifetime_pages),
+                has_managed_printing=has_managed_printing,
+                now_mono=now_mono,
+            )
+
+        # Reconcile Brother / hardware on-device scan counter
+        device_scans_total = (snmp_data or {}).get("device_scans_total", prev.get("device_scans_total"))
+        if device_scans_total is not None:
+            await self._reconcile_device_scans(int(device_scans_total))
+
         self.hardware_status = {
             "online": online,
             "state": state,
@@ -650,10 +789,14 @@ class CupsPrintManager:
             "problem": has_problem,
             "make_and_model": make_and_model,
             "lcd_display": lcd_display,
+            "current_operation": current_operation,
+            "last_device_operation": self.last_device_operation,
             "toner_level": toner,
             "drum_level": drum,
             "drum_remaining_pages": (snmp_data or {}).get("drum_remaining_pages", prev.get("drum_remaining_pages")),
             "lifetime_pages": lifetime_pages,
+            "duplex_pages": (snmp_data or {}).get("duplex_pages", prev.get("duplex_pages")),
+            "device_scans_total": device_scans_total,
             "uptime_seconds": (snmp_data or {}).get("uptime_seconds") or (ipp_data or {}).get("uptime_seconds"),
             "accepting_jobs": bool((ipp_data or {}).get("accepting_jobs", online)),
             "supports_color": supports_color,
@@ -671,6 +814,163 @@ class CupsPrintManager:
             "last_polled_at": utc_now_iso(),
         }
         return self.hardware_status
+
+    async def _record_device_operation(
+        self,
+        message: str,
+        operation: str,
+        *,
+        pages: int | None = None,
+        lcd_display: str = "",
+    ) -> None:
+        self.last_device_operation = message
+        if self.printer_id is not None:
+            await self.db.update_printer(self.printer_id, last_device_operation=message)
+        await self.db.log_activity(
+            "device",
+            f"[{self.cfg.printer_name}] {message}",
+            {"printer_id": self.printer_id, "operation": operation, "pages": pages, "lcd": lcd_display},
+        )
+        await self._emit(
+            "device_operation",
+            {
+                "printer_id": self.printer_id,
+                "printer_name": self.cfg.printer_name,
+                "operation": operation,
+                "message": message,
+                "pages": pages,
+                "lcd_display": lcd_display,
+            },
+        )
+
+    async def _reconcile_lifetime_pages(
+        self,
+        lifetime_pages: int,
+        *,
+        has_managed_printing: bool,
+        now_mono: float,
+    ) -> None:
+        if self._baseline_lifetime_pages is None:
+            self._baseline_lifetime_pages = lifetime_pages
+            if self.printer_id is not None:
+                await self.db.update_printer(self.printer_id, last_lifetime_pages=lifetime_pages)
+            return
+
+        if lifetime_pages < self._baseline_lifetime_pages:
+            # Counter reset (e.g. different printer IP or service reset)
+            self._baseline_lifetime_pages = lifetime_pages
+            if self.printer_id is not None:
+                await self.db.update_printer(self.printer_id, last_lifetime_pages=lifetime_pages)
+            return
+
+        delta = lifetime_pages - self._baseline_lifetime_pages
+        if delta <= 0:
+            return
+
+        # Defer while a managed CUPS job is actively printing so its page credit is booked first
+        if has_managed_printing:
+            return
+
+        used_credit = min(delta, self._managed_pages_credit)
+        self._managed_pages_credit = max(0, self._managed_pages_credit - used_credit)
+        untracked = delta - used_credit
+
+        self._baseline_lifetime_pages = lifetime_pages
+        if self.printer_id is not None:
+            await self.db.update_printer(self.printer_id, last_lifetime_pages=lifetime_pages)
+
+        if untracked <= 0:
+            return
+
+        # Classify whether this was a physical Copy or a Direct USB/LAN Print bypassing CUPS
+        is_copy = (
+            self._recent_device_hint is not None
+            and self._recent_device_hint[0] == "copy"
+            and (now_mono - self._recent_device_hint[2]) <= 120.0
+        )
+        ext_job = (
+            self._recent_external_job
+            if self._recent_external_job is not None and (now_mono - self._recent_external_job[2]) <= 120.0
+            else None
+        )
+        page_word = "page" if untracked == 1 else "pages"
+
+        if is_copy:
+            source = "device_copy"
+            title = f"On-Device Copy ({untracked} {page_word})"
+            origin_user = "device_panel"
+            doc_fmt = "application/x-device-copy"
+            op_kind = "copy"
+            status_msg = "Detected via physical printer copy & page counter"
+            self._recent_device_hint = None
+        elif ext_job:
+            source = "device_direct"
+            title = f"{ext_job[0]} (Direct)"
+            origin_user = ext_job[1] or "device"
+            doc_fmt = "application/x-device-direct"
+            op_kind = "direct_print"
+            status_msg = f"Direct print bypassing CUPS ({untracked} {page_word})"
+            self._recent_external_job = None
+        else:
+            source = "device_direct"
+            title = f"On-Device Print / Copy ({untracked} {page_word})"
+            origin_user = "device_panel"
+            doc_fmt = "application/x-device-direct"
+            op_kind = "direct_print"
+            status_msg = "Detected via hardware lifetime page counter"
+
+        job = await self.db.create_job(
+            title=title,
+            source=source,
+            printer_id=self.printer_id,
+            printer_name=self.cfg.printer_name,
+            origin_user=origin_user,
+            origin_host=self.cfg.printer_host,
+            status="completed",
+            status_message=status_msg,
+            copies=1,
+            sides="one-sided",
+            pages=untracked,
+            document_format=doc_fmt,
+        )
+        await self._record_device_operation(title, op_kind, pages=untracked)
+        await self._emit("print_completed", job)
+
+    async def _reconcile_device_scans(self, device_scans_total: int) -> None:
+        if self._baseline_device_scans is None:
+            self._baseline_device_scans = device_scans_total
+            if self.printer_id is not None:
+                await self.db.update_printer(self.printer_id, last_device_scans=device_scans_total)
+            return
+
+        if device_scans_total < self._baseline_device_scans:
+            self._baseline_device_scans = device_scans_total
+            if self.printer_id is not None:
+                await self.db.update_printer(self.printer_id, last_device_scans=device_scans_total)
+            return
+
+        delta = device_scans_total - self._baseline_device_scans
+        if delta <= 0:
+            return
+
+        used_credit = min(delta, self._managed_scans_credit)
+        self._managed_scans_credit = max(0, self._managed_scans_credit - used_credit)
+        untracked = delta - used_credit
+
+        self._baseline_device_scans = device_scans_total
+        if self.printer_id is not None:
+            await self.db.update_printer(self.printer_id, last_device_scans=device_scans_total)
+
+        if untracked <= 0:
+            return
+
+        scan_word = "scan" if untracked == 1 else "scans"
+        await self._record_device_operation(f"On-Device Scan ({untracked} {scan_word})", "scan", pages=untracked)
+        if self.on_device_scan:
+            try:
+                await self.on_device_scan()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Submit Print Jobs (Web UI / Home Assistant / API / Reprint)
@@ -792,6 +1092,7 @@ class CupsPrintManager:
                     status="completed",
                     status_message=f"Sent directly via IPP (printer job #{res.get('job_id')})",
                 )
+                self._managed_pages_credit += max(1, (pages or 1) * copies)
         except Exception as exc:
             logger.error("Print submission failed for job #%s: %s", job["id"], exc)
             job = await self.db.update_job(
@@ -921,6 +1222,7 @@ class CupsPrintManager:
                 status="completed",
                 status_message=f"Released & sent via IPP (printer job #{res.get('job_id')})",
             )
+            self._managed_pages_credit += max(1, int(job.get("pages") or 1) * int(job.get("copies") or 1))
         else:
             raise RuntimeError("Job cannot be released without CUPS job ID or archived file")
         await self.db.log_activity("queue", f"Released job #{job_id} ({job['title']})")
@@ -1028,6 +1330,8 @@ class CupsPrintManager:
                         original_filename=title,
                         created_at=created_iso,
                     )
+                    if state == "completed":
+                        self._managed_pages_credit += max(1, int(pages_val or detected_pages or 1) * max(1, copies))
                     await self.db.log_activity(
                         "print",
                         f"Captured {source} job '{title}' from {origin_host or origin_user or 'network'}",
@@ -1060,6 +1364,8 @@ class CupsPrintManager:
                     if updates:
                         updated = await self.db.update_job(existing["id"], **updates)
                         if prev_status != "completed" and state == "completed" and updated:
+                            booked_pages = max(1, int(updated.get("pages") or 1) * int(updated.get("copies") or 1))
+                            self._managed_pages_credit += booked_pages
                             await self.db.log_activity(
                                 "print",
                                 f"Completed job #{updated['id']} ({updated['title']})",

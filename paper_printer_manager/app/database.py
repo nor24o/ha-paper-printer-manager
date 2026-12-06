@@ -63,6 +63,9 @@ class Database:
                 queue_paused INTEGER NOT NULL DEFAULT 0,
                 hold_new_jobs INTEGER NOT NULL DEFAULT 0,
                 is_default INTEGER NOT NULL DEFAULT 0,
+                last_lifetime_pages INTEGER,
+                last_device_scans INTEGER,
+                last_device_operation TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -112,7 +115,7 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at DESC);
             """
         )
-        # Safe idempotent migration for pre-v1.3.0 databases
+        # Safe idempotent migration for pre-v1.3.0 / pre-v1.4.0 databases
         cur = await self.conn.execute("PRAGMA table_info(print_jobs)")
         cols = {row["name"] for row in await cur.fetchall()}
         if "printer_id" not in cols:
@@ -120,6 +123,15 @@ class Database:
         if "printer_name" not in cols:
             await self.conn.execute("ALTER TABLE print_jobs ADD COLUMN printer_name TEXT NOT NULL DEFAULT ''")
         await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_print_jobs_printer ON print_jobs(printer_id)")
+
+        p_cur = await self.conn.execute("PRAGMA table_info(printers)")
+        p_cols = {row["name"] for row in await p_cur.fetchall()}
+        if "last_lifetime_pages" not in p_cols:
+            await self.conn.execute("ALTER TABLE printers ADD COLUMN last_lifetime_pages INTEGER")
+        if "last_device_scans" not in p_cols:
+            await self.conn.execute("ALTER TABLE printers ADD COLUMN last_device_scans INTEGER")
+        if "last_device_operation" not in p_cols:
+            await self.conn.execute("ALTER TABLE printers ADD COLUMN last_device_operation TEXT NOT NULL DEFAULT ''")
         await self.conn.commit()
 
     # ------------------------------------------------------------------
@@ -280,6 +292,9 @@ class Database:
             "queue_paused",
             "hold_new_jobs",
             "is_default",
+            "last_lifetime_pages",
+            "last_device_scans",
+            "last_device_operation",
         }
         bool_cols = {"snmp_enabled", "escl_enabled", "queue_paused", "hold_new_jobs", "is_default"}
         updates: dict[str, Any] = {}

@@ -77,6 +77,8 @@
     ha_ingress: "HA Ingress",
     home_assistant: "HA Service",
     web_ui: "Web UI",
+    device_copy: "Device Copy",
+    device_direct: "Device Direct",
     reprint: "Reprint",
     scan_reprint: "Scan Print",
     local_cups: "CUPS",
@@ -267,9 +269,11 @@
     }
 
     const badge = $("printerStatusBadge");
-    const st = p.online ? (p.state || "idle") : "offline";
+    const op = p.current_operation;
+    const activeOp = op && ["copying", "scanning", "attention_required", "warming_up"].includes(op) ? op : null;
+    const st = p.online ? (activeOp || p.state || "idle") : "offline";
     badge.className = `status-pill status-${st}`;
-    badge.textContent = p.online ? st : "offline";
+    badge.textContent = p.online ? st.replace(/_/g, " ") : "offline";
 
     const modelChip = $("printerModelChip");
     if (p.make_and_model && p.make_and_model !== displayName) {

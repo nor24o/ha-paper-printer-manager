@@ -122,11 +122,13 @@ class PrinterFleetManager:
         event_callback: Callable[[str, dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
         *,
         start_mdns: bool = True,
+        on_device_scan: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         self.base_cfg = base_cfg
         self.db = db
         self.event_callback = event_callback
         self.start_mdns = start_mdns
+        self.on_device_scan = on_device_scan
         self.printers: dict[int, ManagedPrinter] = {}
 
     async def initialize(self) -> None:
@@ -173,7 +175,13 @@ class PrinterFleetManager:
 
     async def _mount_printer(self, record: dict[str, Any], *, start_zc: bool = True) -> ManagedPrinter:
         pcfg = build_printer_config(self.base_cfg, record)
-        cups = CupsPrintManager(pcfg, self.db, event_callback=self.event_callback, printer_id=record["id"])
+        cups = CupsPrintManager(
+            pcfg,
+            self.db,
+            event_callback=self.event_callback,
+            printer_id=record["id"],
+            on_device_scan=self.on_device_scan,
+        )
         escl = EsclScannerClient(pcfg)
         zc = ZeroconfFallbackBroadcaster(pcfg)
         mp = ManagedPrinter(
@@ -376,19 +384,25 @@ class PrinterFleetManager:
     # ------------------------------------------------------------------
     async def refresh_printer(self, printer_id: int) -> dict[str, Any]:
         mp = self.resolve(printer_id)
-        hw = await mp.cups.poll_hardware()
-        await mp.cups.sync_cups_jobs()
         if mp.cfg.escl_enabled:
             mp.escl_status = await mp.escl.get_status()
+        scanner_busy = str(mp.escl_status.get("state", "")).lower() == "processing"
+        hw = await mp.cups.poll_hardware(scanner_processing=scanner_busy)
+        await mp.cups.sync_cups_jobs()
         return hw
 
     async def poll_all_hardware(self) -> None:
         async def _poll_one(mp: ManagedPrinter) -> None:
-            await mp.cups.poll_hardware()
             if mp.cfg.escl_enabled:
                 mp.escl_status = await mp.escl.get_status()
+            scanner_busy = str(mp.escl_status.get("state", "")).lower() == "processing"
+            await mp.cups.poll_hardware(scanner_processing=scanner_busy)
 
         await asyncio.gather(*(_poll_one(mp) for mp in list(self.printers.values())), return_exceptions=True)
+
+    @property
+    def any_wants_fast_poll(self) -> bool:
+        return any(mp.cups.wants_fast_poll for mp in self.printers.values())
 
     async def sync_all_cups_jobs(self) -> int:
         results = await asyncio.gather(

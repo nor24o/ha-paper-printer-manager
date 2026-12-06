@@ -698,6 +698,21 @@ input:focus, select:focus, textarea:focus {
   border-color: rgba(56, 189, 248, 0.38);
   color: #7dd3fc;
 }
+.source-device_copy, .source-device_direct {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+.status-copying, .status-scanning, .status-warming_up {
+  background: rgba(168, 85, 247, 0.22);
+  color: #d8b4fe;
+  border-color: rgba(192, 132, 252, 0.45);
+}
+.status-attention_required {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+  border-color: rgba(248, 113, 113, 0.5);
+}
 
 /* Glass Scan Cards */
 .scans-grid {
