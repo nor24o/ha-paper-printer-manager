@@ -25,7 +25,17 @@ export DATA_DIR="${DATA_DIR:-/data}"
 echo "[paper-printer-manager] Starting up..."
 echo "[paper-printer-manager] CUPS port: ${CUPS_PORT} | mDNS: ${ENABLE_MDNS} | Scans dir: ${SCANS_DIR}"
 
-mkdir -p "${DATA_DIR}/archive" "${DATA_DIR}/thumbnails" "${SCANS_DIR}" /run/cups /var/spool/cups /var/log/cups /var/run/avahi-daemon
+mkdir -p "${DATA_DIR}/archive" "${DATA_DIR}/thumbnails" "${DATA_DIR}/cups/ppd" "${SCANS_DIR}" /etc/cups/ppd /run/cups /var/spool/cups /var/log/cups /var/run/avahi-daemon
+
+# Restore persisted CUPS queues, PPDs, and stable UUIDs across add-on updates & restarts
+if [[ -s "${DATA_DIR}/cups/printers.conf" ]]; then
+    echo "[paper-printer-manager] Restoring persisted CUPS queues and UUIDs from ${DATA_DIR}/cups..."
+    cp -a "${DATA_DIR}/cups/printers.conf" /etc/cups/printers.conf
+    chmod 600 /etc/cups/printers.conf || true
+    if [[ -d "${DATA_DIR}/cups/ppd" ]]; then
+        cp -a "${DATA_DIR}/cups/ppd/." /etc/cups/ppd/ 2>/dev/null || true
+    fi
+fi
 
 # Render CUPS config with configured port
 sed "s/__CUPS_PORT__/${CUPS_PORT}/g" /etc/cups/cupsd.conf.template > /etc/cups/cupsd.conf
@@ -43,13 +53,14 @@ for i in $(seq 1 25); do
     sleep 0.4
 done
 
-# Bootstrap Brother DCP-L2550DN CUPS queue and Avahi service XML
+# Bootstrap CUPS queues, sync deterministic UUIDs, and generate LAN-scoped Avahi config & XMLs
 python3 -m app.bootstrap || echo "[paper-printer-manager] Warning: bootstrap returned non-zero; manager will retry dynamically."
 
 # Start Avahi daemon for native Android (Mopria) + iOS (AirPrint) LAN discovery
 if [[ "${ENABLE_MDNS}" == "true" ]]; then
     rm -f /var/run/avahi-daemon/pid
-    echo "[paper-printer-manager] Starting avahi-daemon (no-dbus, coexist mode)..."
+    AVAHI_LINE=$(grep -E '^(host-name|allow-interfaces|deny-interfaces)=' /etc/avahi/avahi-daemon.conf 2>/dev/null | tr '\n' ' ' || true)
+    echo "[paper-printer-manager] Starting avahi-daemon (no-dbus, coexist mode: ${AVAHI_LINE})..."
     if /usr/sbin/avahi-daemon --no-drop-root --no-rlimits --daemonize; then
         echo "[paper-printer-manager] avahi-daemon started cleanly."
         export AVAHI_ACTIVE="true"

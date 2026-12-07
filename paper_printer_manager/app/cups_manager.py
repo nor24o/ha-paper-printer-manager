@@ -20,11 +20,232 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .config import AppConfig, is_tailscale_ip
 from .database import Database, utc_now_iso
-from .ipp_client import JOB_STATE_MAP, IppClient
-from .mdns_manager import write_avahi_service_file
+from .ipp_client import JOB_STATE_MAP, PRINTER_STATE_MAP, IppClient
+from .mdns_manager import reload_avahi_daemon, write_avahi_service_file
 from .snmp_client import poll_printer_snmp
 
 logger = logging.getLogger(__name__)
+
+ETC_CUPS_DIR = Path("/etc/cups")
+CUPS_CONF_PATH = ETC_CUPS_DIR / "cupsd.conf"
+CUPS_PRINTERS_CONF_PATH = ETC_CUPS_DIR / "printers.conf"
+
+
+def normalize_uuid_bare(raw: str | None) -> str:
+    """Strip any 'urn:uuid:' prefix and return a lowercase bare UUID string."""
+    val = (raw or "").strip()
+    if val.lower().startswith("urn:uuid:"):
+        val = val[len("urn:uuid:") :]
+    return val.lower()
+
+
+def patch_cups_printers_conf_uuids(
+    printers_conf_path: Path,
+    queue_uuids: dict[str, str],
+) -> bool:
+    """Ensure every managed queue in CUPS printers.conf carries its deterministic UUID.
+
+    Must only be called while cupsd is stopped so cupsd does not overwrite the file on flush.
+    Returns True if any UUID line was updated or inserted.
+    """
+    if not queue_uuids or not printers_conf_path.exists():
+        return False
+
+    normalized_map = {q: f"urn:uuid:{normalize_uuid_bare(u)}" for q, u in queue_uuids.items() if u}
+    original_text = printers_conf_path.read_text(encoding="utf-8", errors="replace")
+    lines = original_text.splitlines(keepends=True)
+
+    out_lines: list[str] = []
+    current_queue: str | None = None
+    uuid_seen = False
+    changed = False
+
+    open_re = re.compile(r"^\s*<(?:Default)?Printer\s+([^\s>]+)\s*>\s*$")
+    close_re = re.compile(r"^\s*</(?:Default)?Printer>\s*$")
+    uuid_re = re.compile(r"^(\s*)UUID\s+(\S+)(.*)$")
+
+    for line in lines:
+        m_open = open_re.match(line)
+        if m_open:
+            current_queue = m_open.group(1)
+            uuid_seen = False
+            out_lines.append(line)
+            continue
+
+        if current_queue is not None:
+            if close_re.match(line):
+                expected = normalized_map.get(current_queue)
+                if expected and not uuid_seen:
+                    out_lines.append(f"UUID {expected}\n")
+                    changed = True
+                current_queue = None
+                uuid_seen = False
+                out_lines.append(line)
+                continue
+
+            expected = normalized_map.get(current_queue)
+            m_uuid = uuid_re.match(line)
+            if m_uuid:
+                uuid_seen = True
+                if expected and m_uuid.group(2).strip().lower() != expected.lower():
+                    out_lines.append(f"{m_uuid.group(1)}UUID {expected}\n")
+                    changed = True
+                else:
+                    out_lines.append(line)
+                continue
+
+        out_lines.append(line)
+
+    new_text = "".join(out_lines)
+    if changed and new_text != original_text:
+        printers_conf_path.write_text(new_text, encoding="utf-8")
+        try:
+            printers_conf_path.chmod(0o600)
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def persist_cups_state(
+    persist_dir: Path,
+    etc_cups_dir: Path = ETC_CUPS_DIR,
+) -> bool:
+    """Back up CUPS printers.conf and PPDs into persistent /data/cups storage."""
+    src_conf = etc_cups_dir / "printers.conf"
+    if not src_conf.exists() or src_conf.stat().st_size == 0:
+        return False
+    try:
+        persist_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_conf, persist_dir / "printers.conf")
+        src_ppd_dir = etc_cups_dir / "ppd"
+        dst_ppd_dir = persist_dir / "ppd"
+        if src_ppd_dir.exists():
+            dst_ppd_dir.mkdir(parents=True, exist_ok=True)
+            for ppd in src_ppd_dir.glob("*.ppd"):
+                shutil.copy2(ppd, dst_ppd_dir / ppd.name)
+        return True
+    except OSError as exc:
+        logger.debug("Could not persist CUPS state to %s: %s", persist_dir, exc)
+        return False
+
+
+def restore_cups_state(
+    persist_dir: Path,
+    etc_cups_dir: Path = ETC_CUPS_DIR,
+) -> bool:
+    """Restore persisted CUPS printers.conf and PPDs before starting cupsd."""
+    src_conf = persist_dir / "printers.conf"
+    if not src_conf.exists() or src_conf.stat().st_size == 0:
+        return False
+    try:
+        etc_cups_dir.mkdir(parents=True, exist_ok=True)
+        dst_conf = etc_cups_dir / "printers.conf"
+        shutil.copy2(src_conf, dst_conf)
+        try:
+            dst_conf.chmod(0o600)
+        except OSError:
+            pass
+        src_ppd_dir = persist_dir / "ppd"
+        dst_ppd_dir = etc_cups_dir / "ppd"
+        if src_ppd_dir.exists():
+            dst_ppd_dir.mkdir(parents=True, exist_ok=True)
+            for ppd in src_ppd_dir.glob("*.ppd"):
+                shutil.copy2(ppd, dst_ppd_dir / ppd.name)
+        return True
+    except OSError as exc:
+        logger.debug("Could not restore CUPS state from %s: %s", persist_dir, exc)
+        return False
+
+
+async def is_cups_daemon_running() -> bool:
+    """Return True if cupsd responds to `lpstat -r`."""
+    if not shutil.which("lpstat"):
+        return False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "lpstat",
+            "-r",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        rc = await asyncio.wait_for(proc.wait(), timeout=4.0)
+        return rc == 0
+    except Exception:
+        return False
+
+
+async def stop_cups_daemon(timeout: float = 6.0) -> bool:
+    """Gracefully terminate cupsd so it flushes printers.conf cleanly to disk."""
+    import os
+    import signal
+
+    pids: list[int] = []
+    proc_root = Path("/proc")
+    if proc_root.exists():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                if comm == "cupsd":
+                    pids.append(int(entry.name))
+            except OSError:
+                continue
+
+    if not pids:
+        return True
+
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        alive = False
+        for pid in pids:
+            if (proc_root / str(pid)).exists():
+                alive = True
+                break
+        if not alive:
+            return True
+        await asyncio.sleep(0.15)
+
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    await asyncio.sleep(0.2)
+    return True
+
+
+async def start_cups_daemon(conf_path: Path = CUPS_CONF_PATH, wait_timeout: float = 10.0) -> bool:
+    """Start cupsd and wait until `lpstat -r` reports it ready."""
+    cupsd_bin = shutil.which("cupsd") or ("/usr/sbin/cupsd" if Path("/usr/sbin/cupsd").exists() else None)
+    if not cupsd_bin:
+        return False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            cupsd_bin,
+            "-c",
+            str(conf_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=8.0)
+    except Exception as exc:
+        logger.warning("Failed launching cupsd: %s", exc)
+        return False
+
+    deadline = time.monotonic() + wait_timeout
+    while time.monotonic() < deadline:
+        if await is_cups_daemon_running():
+            return True
+        await asyncio.sleep(0.25)
+    return False
 
 MEDIA_MAP = {
     "a4": "iso_a4_210x297mm",
@@ -328,8 +549,13 @@ class CupsPrintManager:
 
         self.cups_available: bool = False
         self.cups_driver_mode: str = "uninitialized"
+        self.cups_printer_uuid: str | None = None
+        self.cups_queue_state: str = "unknown"
+        self.cups_accepting_jobs: bool = True
         self.detected_ipp_url: str | None = None
         self._last_mdns_sig: tuple[Any, ...] | None = None
+        self._driver_upgrade_attempts: int = 0
+        self._last_driver_upgrade_ts: float = 0.0
         self.queue_paused: bool = False
         self.hold_new_jobs: bool = cfg.hold_new_jobs_by_default
 
@@ -372,11 +598,26 @@ class CupsPrintManager:
             "detected_uri": cfg.effective_printer_uri,
             "cups_available": False,
             "cups_driver_mode": "uninitialized",
+            "cups_queue_state": "unknown",
+            "cups_accepting_jobs": True,
+            "cups_printer_uuid": None,
+            "uuid_synced": False,
             "queue_paused": False,
             "hold_new_jobs": cfg.hold_new_jobs_by_default,
             "last_polled_at": None,
         }
         self._sync_lock = asyncio.Lock()
+
+    @property
+    def effective_mdns_uuid(self) -> str:
+        """Return CUPS's live UUID if known, else our deterministic UUID — ensuring Avahi & CUPS always match."""
+        return normalize_uuid_bare(self.cups_printer_uuid) or self.cfg.printer_uuid
+
+    @property
+    def uuid_synced(self) -> bool:
+        if not self.cups_printer_uuid:
+            return False
+        return normalize_uuid_bare(self.cups_printer_uuid) == self.cfg.printer_uuid.lower()
 
     @property
     def wants_fast_poll(self) -> bool:
@@ -429,8 +670,14 @@ class CupsPrintManager:
             if self.queue_paused:
                 await self._run_cmd(["cupsdisable", self.cfg.queue_name])
             else:
+                await self._run_cmd(["cupsaccept", self.cfg.queue_name])
                 await self._run_cmd(["cupsenable", self.cfg.queue_name])
+            await self.refresh_cups_queue_metadata()
             self.hardware_status["cups_driver_mode"] = self.cups_driver_mode
+            self.hardware_status["cups_queue_state"] = self.cups_queue_state
+            self.hardware_status["cups_accepting_jobs"] = self.cups_accepting_jobs
+            self.hardware_status["cups_printer_uuid"] = self.cups_printer_uuid
+            self.hardware_status["uuid_synced"] = self.uuid_synced
 
     async def _run_cmd(self, cmd: list[str], timeout: float = 15.0) -> tuple[int, str, str]:
         if not shutil.which(cmd[0]):
@@ -450,6 +697,79 @@ class CupsPrintManager:
         rc, _, _ = await self._run_cmd(["lpstat", "-r"], timeout=5.0)
         return rc == 0
 
+    async def query_cups_queue_attributes(self) -> dict[str, Any] | None:
+        """Query local CUPS queue IPP attributes (printer-uuid, state, accepting-jobs, device-uri)."""
+        if not self.cups_available:
+            return None
+        try:
+            return await self.ipp.get_printer_attributes(
+                self.cfg.cups_queue_url,
+                requested=[
+                    "printer-uuid",
+                    "printer-state",
+                    "printer-state-reasons",
+                    "printer-is-accepting-jobs",
+                    "device-uri",
+                    "printer-make-and-model",
+                    "printer-info",
+                    "printer-location",
+                ],
+            )
+        except Exception as exc:
+            logger.debug("Local CUPS queue attribute query failed for %s: %s", self.cfg.queue_name, exc)
+            return None
+
+    async def refresh_cups_queue_metadata(self) -> dict[str, Any] | None:
+        """Read live CUPS queue UUID, state, and accepting status into memory."""
+        attrs = await self.query_cups_queue_attributes()
+        if not attrs:
+            return None
+        raw_uuid = attrs.get("printer-uuid")
+        if raw_uuid:
+            self.cups_printer_uuid = str(raw_uuid)
+        state_code = attrs.get("printer-state")
+        if isinstance(state_code, int):
+            self.cups_queue_state = PRINTER_STATE_MAP.get(state_code, "unknown")
+        if "printer-is-accepting-jobs" in attrs:
+            self.cups_accepting_jobs = bool(attrs["printer-is-accepting-jobs"])
+        self.hardware_status["cups_queue_state"] = self.cups_queue_state
+        self.hardware_status["cups_accepting_jobs"] = self.cups_accepting_jobs
+        self.hardware_status["cups_printer_uuid"] = self.cups_printer_uuid
+        self.hardware_status["uuid_synced"] = self.uuid_synced
+        return attrs
+
+    async def ensure_queue_healthy(self) -> dict[str, Any]:
+        """Auto-heal a CUPS queue if it accidentally entered stopped/rejecting state (e.g. printer deep sleep)."""
+        self.cups_available = await self._check_cups_running()
+        if not self.cups_available:
+            self.cups_queue_state = "offline"
+            return {"ok": False, "healed": False, "state": "offline"}
+
+        attrs = await self.refresh_cups_queue_metadata()
+        if attrs is None:
+            # Queue missing from CUPS scheduler -> recreate it cleanly
+            res = await self.ensure_cups_queue()
+            await self.refresh_cups_queue_metadata()
+            return {"ok": bool(res.get("ok")), "healed": True, "recreated": True, "state": self.cups_queue_state}
+
+        healed = False
+        if not self.queue_paused and (self.cups_queue_state == "stopped" or not self.cups_accepting_jobs):
+            logger.warning(
+                "CUPS queue '%s' unexpectedly became state=%s accepting=%s; auto-recovering",
+                self.cfg.queue_name,
+                self.cups_queue_state,
+                self.cups_accepting_jobs,
+            )
+            await self._run_cmd(["cupsaccept", self.cfg.queue_name])
+            await self._run_cmd(["cupsenable", self.cfg.queue_name])
+            await self.refresh_cups_queue_metadata()
+            await self.db.log_activity(
+                "queue",
+                f"[{self.cfg.printer_name}] Auto-recovered CUPS queue so native mobile/LAN printing stays online",
+            )
+            healed = True
+        return {"ok": True, "healed": healed, "state": self.cups_queue_state, "accepting": self.cups_accepting_jobs}
+
     async def ensure_cups_queue(self, force_reconfigure: bool = False) -> dict[str, Any]:
         """Provision or refresh the universal CUPS print queue (IPP Everywhere + multi-vendor fallback)."""
         self.cups_available = await self._check_cups_running()
@@ -457,8 +777,27 @@ class CupsPrintManager:
             return {"ok": False, "mode": "direct_ipp", "message": "CUPS scheduler is not running"}
 
         rc_exists, _, _ = await self._run_cmd(["lpstat", "-p", self.cfg.queue_name], timeout=5.0)
-        if rc_exists == 0 and not force_reconfigure and self.cups_driver_mode == "everywhere":
-            return {"ok": True, "mode": self.cups_driver_mode, "message": "Queue already configured"}
+        if rc_exists == 0 and not force_reconfigure:
+            attrs = await self.refresh_cups_queue_metadata()
+            if attrs:
+                existing_uri = str(attrs.get("device-uri") or "")
+                existing_info = str(attrs.get("printer-info") or "")
+                existing_loc = str(attrs.get("printer-location") or "")
+                existing_model = str(attrs.get("printer-make-and-model") or "").lower()
+                uri_matches = (
+                    (self.cfg.printer_uri.strip() and existing_uri == self.cfg.printer_uri.strip())
+                    or (not self.cfg.printer_uri.strip() and self.cfg.printer_host in existing_uri)
+                )
+                meta_matches = existing_info == self.cfg.printer_name and existing_loc == self.cfg.printer_location
+                is_everywhere = any(k in existing_model for k in ("everywhere", "driverless"))
+                if uri_matches and meta_matches and (is_everywhere or self.cups_driver_mode != "uninitialized"):
+                    if is_everywhere:
+                        self.cups_driver_mode = "everywhere"
+                    elif self.cups_driver_mode == "uninitialized":
+                        self.cups_driver_mode = "fallback:existing"
+                    return {"ok": True, "mode": self.cups_driver_mode, "message": "Queue already configured"}
+            elif self.cups_driver_mode == "everywhere":
+                return {"ok": True, "mode": self.cups_driver_mode, "message": "Queue already configured"}
 
         # If no custom printer_uri is forced, probe standard IPP endpoints (/ipp/print, /ipp/printer, /ipp, /)
         if not self.cfg.printer_uri.strip() and not self.detected_ipp_url:
@@ -540,6 +879,8 @@ class CupsPrintManager:
         if not self.queue_paused:
             await self._run_cmd(["cupsenable", self.cfg.queue_name])
         await self._apply_hold_policy_to_cups(self.hold_new_jobs)
+        await self.refresh_cups_queue_metadata()
+        persist_cups_state(self.cfg.cups_persist_dir)
 
     async def remove_cups_queue(self) -> None:
         if self.cups_available:
@@ -619,8 +960,16 @@ class CupsPrintManager:
         online = bool(ipp_data or snmp_data)
         prev = self.hardware_status
 
-        # Upgrade fallback CUPS driver automatically once the printer comes online
-        if ipp_data and self.cups_available and self.cups_driver_mode.startswith("fallback"):
+        # Upgrade fallback CUPS driver automatically once the printer comes online (rate-limited to avoid queue churn)
+        if (
+            ipp_data
+            and self.cups_available
+            and self.cups_driver_mode.startswith("fallback")
+            and self._driver_upgrade_attempts < 3
+            and (time.monotonic() - self._last_driver_upgrade_ts) >= 300.0
+        ):
+            self._driver_upgrade_attempts += 1
+            self._last_driver_upgrade_ts = time.monotonic()
             asyncio.create_task(self.ensure_cups_queue(force_reconfigure=True))
 
         # Merge supplies: prefer SNMP when populated with levels, else IPP markers with levels
@@ -672,16 +1021,20 @@ class CupsPrintManager:
         else:
             supports_duplex = bool((ipp_data or {}).get("supports_duplex", prev.get("supports_duplex", True)))
 
-        # Refresh Avahi XML automatically if detected printer model/color/duplex changed
-        mdns_sig = (make_and_model, supports_color, supports_duplex)
+        # Refresh Avahi XML automatically if detected printer model/color/duplex/UUID changed
+        effective_uuid = self.effective_mdns_uuid
+        mdns_sig = (make_and_model, supports_color, supports_duplex, effective_uuid)
         if online and self.cfg.enable_mdns and self.cfg.avahi_active and mdns_sig != self._last_mdns_sig:
             self._last_mdns_sig = mdns_sig
-            write_avahi_service_file(
+            written = write_avahi_service_file(
                 self.cfg,
                 make_and_model=make_and_model,
                 supports_color=supports_color,
                 supports_duplex=supports_duplex,
+                printer_uuid=effective_uuid,
             )
+            if written is not None:
+                await reload_avahi_daemon()
 
         state = "offline"
         reasons: list[str] = []
@@ -809,6 +1162,10 @@ class CupsPrintManager:
             "detected_uri": self.active_cups_uri,
             "cups_available": self.cups_available,
             "cups_driver_mode": self.cups_driver_mode,
+            "cups_queue_state": self.cups_queue_state,
+            "cups_accepting_jobs": self.cups_accepting_jobs,
+            "cups_printer_uuid": self.cups_printer_uuid,
+            "uuid_synced": self.uuid_synced,
             "queue_paused": self.queue_paused,
             "hold_new_jobs": self.hold_new_jobs,
             "last_polled_at": utc_now_iso(),

@@ -6,11 +6,16 @@ Listen 0.0.0.0:__CUPS_PORT__
 Listen /run/cups/cups.sock
 
 ServerAlias *
-Browsing On
+Browsing Off
 BrowseLocalProtocols none
 DefaultAuthType None
+DefaultEncryption Never
 WebInterface Yes
 DefaultShared Yes
+KeepAlive Yes
+MaxClients 200
+Timeout 300
+IdleExitTimeout 0
 
 # Keep job metadata and spooled document files so Paper Printer Manager can archive & reprint them
 PreserveJobHistory Yes

@@ -18,6 +18,83 @@ logger = logging.getLogger(__name__)
 
 TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
+VIRTUAL_IFACE_PREFIXES = (
+    "lo",
+    "hassio",
+    "docker",
+    "veth",
+    "br-",
+    "virbr",
+    "cni",
+    "flannel",
+    "kube",
+    "calico",
+    "podman",
+    "tailscale",
+    "wg",
+    "tun",
+    "tap",
+    "utun",
+    "zt",
+)
+
+
+def is_virtual_interface(ifname: str) -> bool:
+    """Return True for loopback, Docker/HA bridge, veth, or VPN tunnel interfaces."""
+    name = (ifname or "").strip().lower()
+    if not name:
+        return True
+    return any(name == p or name.startswith(p) for p in VIRTUAL_IFACE_PREFIXES)
+
+
+def detect_lan_interfaces(primary_lan_ip: str | None = None) -> list[str]:
+    """Return real physical/LAN Linux interface names that carry non-loopback, non-VPN IPv4 addresses."""
+    ifaces: list[str] = []
+    primary_iface: str | None = None
+
+    try:
+        import fcntl
+        import struct
+
+        net_dir = Path("/sys/class/net")
+        if net_dir.exists():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                for iface_path in sorted(net_dir.iterdir(), key=lambda p: p.name):
+                    ifname = iface_path.name
+                    if is_virtual_interface(ifname):
+                        continue
+                    try:
+                        operstate = (iface_path / "operstate").read_text(encoding="utf-8").strip().lower()
+                    except OSError:
+                        operstate = "unknown"
+                    if operstate not in ("up", "unknown"):
+                        continue
+                    try:
+                        res = fcntl.ioctl(
+                            sock.fileno(),
+                            0x8915,  # SIOCGIFADDR
+                            struct.pack("256s", ifname[:15].encode("utf-8")),
+                        )
+                        ip_str = socket.inet_ntoa(res[20:24])
+                        ip_obj = ipaddress.ip_address(ip_str)
+                    except (OSError, ValueError):
+                        continue
+                    if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj in TAILSCALE_CGNAT:
+                        continue
+                    if primary_lan_ip and ip_str == primary_lan_ip:
+                        primary_iface = ifname
+                    elif ifname not in ifaces:
+                        ifaces.append(ifname)
+            finally:
+                sock.close()
+    except ImportError:
+        pass
+
+    if primary_iface:
+        ifaces.insert(0, primary_iface)
+    return ifaces
+
 
 def _parse_bool(value: Any, default: bool = False) -> bool:
     if value is None:
@@ -112,10 +189,12 @@ def detect_network_info() -> dict[str, Any]:
             if addr not in lan_ips:
                 lan_ips.append(addr)
 
+    lan_ip = lan_ips[0] if lan_ips else "127.0.0.1"
     return {
         "hostname": hostname,
-        "lan_ip": lan_ips[0] if lan_ips else "127.0.0.1",
+        "lan_ip": lan_ip,
         "lan_ips": lan_ips,
+        "lan_interfaces": detect_lan_interfaces(lan_ip),
         "tailscale_ip": tailscale_ips[0] if tailscale_ips else None,
         "tailscale_ips": tailscale_ips,
     }
@@ -217,6 +296,10 @@ class AppConfig:
         return self.data_dir / "thumbnails"
 
     @property
+    def cups_persist_dir(self) -> Path:
+        return self.data_dir / "cups"
+
+    @property
     def printer_uuid(self) -> str:
         return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ppm.{self.queue_name}.{self.printer_host}"))
 
@@ -234,6 +317,7 @@ class AppConfig:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.archive_dir.mkdir(parents=True, exist_ok=True)
         self.thumbnails_dir.mkdir(parents=True, exist_ok=True)
+        self.cups_persist_dir.mkdir(parents=True, exist_ok=True)
         self.scans_dir.mkdir(parents=True, exist_ok=True)
 
     @classmethod

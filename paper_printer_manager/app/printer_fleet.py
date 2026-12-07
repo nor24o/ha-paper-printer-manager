@@ -10,12 +10,21 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Coroutine
 
 from .config import AppConfig, detect_network_info
-from .cups_manager import CupsPrintManager
+from .cups_manager import (
+    CUPS_PRINTERS_CONF_PATH,
+    CupsPrintManager,
+    is_cups_daemon_running,
+    patch_cups_printers_conf_uuids,
+    persist_cups_state,
+    start_cups_daemon,
+    stop_cups_daemon,
+)
 from .database import Database
 from .escl_scanner import EsclScannerClient
 from .mdns_manager import (
     ZeroconfFallbackBroadcaster,
-    cleanup_legacy_avahi_service,
+    cleanup_stale_avahi_services,
+    reload_avahi_daemon,
     remove_avahi_service_file,
     write_avahi_service_file,
 )
@@ -103,7 +112,8 @@ class ManagedPrinter:
             hw["protocols"] = list(hw.get("protocols", [])) + ["AirScan"]
         return {
             **self.record,
-            "uuid": self.cfg.printer_uuid,
+            "uuid": self.cups.effective_mdns_uuid,
+            "deterministic_uuid": self.cfg.printer_uuid,
             "effective_uri": self.cups.active_cups_uri,
             "status": hw,
             "scanner": self.escl_status,
@@ -163,15 +173,15 @@ class PrinterFleetManager:
             await self.db.conn.commit()
             rows = [seeded]
 
-        if self.base_cfg.enable_mdns and self.base_cfg.avahi_active:
-            cleanup_legacy_avahi_service()
-
         for row in rows:
             await self._mount_printer(row, start_zc=self.start_mdns)
 
         default_p = self.get_default()
         if default_p:
             await default_p.cups.set_cups_default()
+
+        await self.sync_cups_uuids_and_persist(allow_cups_restart=True)
+        await self.sync_avahi_services(reload_daemon=self.base_cfg.avahi_active)
 
     async def _mount_printer(self, record: dict[str, Any], *, start_zc: bool = True) -> ManagedPrinter:
         pcfg = build_printer_config(self.base_cfg, record)
@@ -200,14 +210,93 @@ class PrinterFleetManager:
         )
         await cups.initialize()
 
-        if pcfg.enable_mdns:
-            if pcfg.avahi_active:
-                write_avahi_service_file(pcfg)
-            elif start_zc:
-                await zc.start()
+        if pcfg.enable_mdns and not pcfg.avahi_active and start_zc:
+            await zc.start(printer_uuid=cups.effective_mdns_uuid)
 
         self.printers[mp.id] = mp
         return mp
+
+    async def sync_cups_uuids_and_persist(self, *, allow_cups_restart: bool = True) -> dict[str, Any]:
+        """Keep CUPS printers.conf UUIDs strictly synced with deterministic printer UUIDs and persisted in /data/cups."""
+        if not any(mp.cups.cups_available for mp in self.printers.values()):
+            return {"synced": False, "restarted": False, "persisted": False}
+
+        queue_uuids = {mp.queue_name: mp.cfg.printer_uuid for mp in self.printers.values()}
+        mismatched = False
+        for mp in self.printers.values():
+            await mp.cups.refresh_cups_queue_metadata()
+            if not mp.cups.uuid_synced:
+                mismatched = True
+
+        restarted = False
+        if mismatched and allow_cups_restart and CUPS_PRINTERS_CONF_PATH.exists():
+            logger.info(
+                "Synchronizing CUPS printers.conf UUIDs with deterministic Mopria/AirPrint UUIDs for queues: %s",
+                ", ".join(sorted(queue_uuids.keys())),
+            )
+            await stop_cups_daemon()
+            patched = patch_cups_printers_conf_uuids(CUPS_PRINTERS_CONF_PATH, queue_uuids)
+            started = await start_cups_daemon()
+            restarted = True
+            if not started:
+                logger.warning("cupsd did not come back promptly after UUID patch")
+            else:
+                for mp in self.printers.values():
+                    mp.cups.cups_available = True
+                    await mp.cups.refresh_cups_queue_metadata()
+                    # Re-apply expected enable/pause state after restart
+                    if not mp.cups.queue_paused:
+                        await mp.cups._run_cmd(["cupsaccept", mp.queue_name])
+                        await mp.cups._run_cmd(["cupsenable", mp.queue_name])
+            if patched:
+                logger.info("Patched CUPS printers.conf UUIDs successfully")
+
+        persisted = persist_cups_state(self.base_cfg.cups_persist_dir)
+        return {"synced": all(mp.cups.uuid_synced for mp in self.printers.values()), "restarted": restarted, "persisted": persisted}
+
+    async def sync_avahi_services(self, *, reload_daemon: bool = True) -> None:
+        """Clean stale .service files, write current per-queue Avahi XMLs with matching UUIDs, and reload Avahi."""
+        if not self.base_cfg.enable_mdns:
+            return
+        active_queues = [mp.queue_name for mp in self.printers.values()]
+        cleanup_stale_avahi_services(active_queues)
+        for mp in self.all_ordered():
+            hw = mp.cups.hardware_status
+            write_avahi_service_file(
+                mp.cfg,
+                make_and_model=hw.get("make_and_model"),
+                supports_color=hw.get("supports_color"),
+                supports_duplex=hw.get("supports_duplex"),
+                printer_uuid=mp.cups.effective_mdns_uuid,
+            )
+        if reload_daemon and self.base_cfg.avahi_active:
+            await reload_avahi_daemon()
+
+    async def ensure_all_queues_healthy(self) -> list[dict[str, Any]]:
+        """Auto-heal any accidentally stopped/disabled CUPS queue across the fleet."""
+        results: list[dict[str, Any]] = []
+        any_recreated = False
+        for mp in list(self.printers.values()):
+            res = await mp.cups.ensure_queue_healthy()
+            if res.get("recreated"):
+                any_recreated = True
+            results.append({"printer_id": mp.id, "queue_name": mp.queue_name, **res})
+        if any_recreated:
+            await self.sync_cups_uuids_and_persist(allow_cups_restart=True)
+            await self.sync_avahi_services(reload_daemon=self.base_cfg.avahi_active)
+        return results
+
+    async def activate_zeroconf_fallback(self) -> None:
+        """Start Python zeroconf fallback broadcasters if avahi-daemon cannot run."""
+        for mp in list(self.printers.values()):
+            hw = mp.cups.hardware_status
+            await mp.zeroconf.start(
+                make_and_model=hw.get("make_and_model"),
+                supports_color=hw.get("supports_color"),
+                supports_duplex=hw.get("supports_duplex"),
+                printer_uuid=mp.cups.effective_mdns_uuid,
+                force=True,
+            )
 
     async def shutdown(self) -> None:
         for mp in list(self.printers.values()):
@@ -243,7 +332,11 @@ class PrinterFleetManager:
         return "inactive"
 
     def all_uuids(self) -> set[str]:
-        return {mp.cfg.printer_uuid.lower() for mp in self.printers.values()}
+        uuids: set[str] = set()
+        for mp in self.printers.values():
+            uuids.add(mp.cfg.printer_uuid.lower())
+            uuids.add(mp.cups.effective_mdns_uuid.lower())
+        return uuids
 
     # ------------------------------------------------------------------
     # Live Fleet CRUD (Add / Update / Remove / Set Default)
@@ -306,6 +399,8 @@ class PrinterFleetManager:
         mp = await self._mount_printer(rec, start_zc=self.start_mdns)
         if rec["is_default"]:
             await mp.cups.set_cups_default()
+        await self.sync_cups_uuids_and_persist(allow_cups_restart=True)
+        await self.sync_avahi_services(reload_daemon=self.base_cfg.avahi_active)
 
         await self.db.log_activity("system", f"Added printer '{mp.name}' ({mp.record['host']}, queue={mp.queue_name})")
         # Best-effort immediate poll in background/short timeout
@@ -344,6 +439,8 @@ class PrinterFleetManager:
         mp = await self._mount_printer(updated_rec, start_zc=self.start_mdns)
         if updated_rec.get("is_default"):
             await mp.cups.set_cups_default()
+        await self.sync_cups_uuids_and_persist(allow_cups_restart=True)
+        await self.sync_avahi_services(reload_daemon=self.base_cfg.avahi_active)
         await self.db.log_activity("system", f"Updated printer '{mp.name}' ({mp.record['host']})")
         return mp
 
@@ -375,6 +472,8 @@ class PrinterFleetManager:
         new_default = self.get_default()
         if new_default:
             await new_default.cups.set_cups_default()
+        persist_cups_state(self.base_cfg.cups_persist_dir)
+        await self.sync_avahi_services(reload_daemon=self.base_cfg.avahi_active)
 
         await self.db.log_activity("system", f"Removed printer '{mp.name}' (queue={mp.queue_name})")
         return deleted or mp.record

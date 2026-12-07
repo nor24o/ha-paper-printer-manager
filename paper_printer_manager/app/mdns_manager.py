@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import socket
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from xml.sax.saxutils import escape
 
 from .config import AppConfig, detect_network_info
@@ -15,6 +16,77 @@ logger = logging.getLogger(__name__)
 
 AVAHI_SERVICES_DIR = Path("/etc/avahi/services")
 AVAHI_SERVICE_PATH = AVAHI_SERVICES_DIR / "paper-printer-manager.service"
+AVAHI_DAEMON_CONF_PATH = Path("/etc/avahi/avahi-daemon.conf")
+AVAHI_HOSTNAME = "paper-printer-hub"
+
+
+def render_avahi_daemon_conf(
+    lan_interfaces: Iterable[str] | None = None,
+    *,
+    host_name: str = AVAHI_HOSTNAME,
+) -> str:
+    """Render an HAOS-safe avahi-daemon.conf that avoids homeassistant.local & Docker bridge conflicts."""
+    clean_ifaces = [i.strip() for i in (lan_interfaces or []) if i and i.strip()]
+    if clean_ifaces:
+        iface_directive = f"allow-interfaces={','.join(clean_ifaces)}"
+    else:
+        iface_directive = "deny-interfaces=lo,hassio,docker0,tailscale0"
+    safe_host = "".join(c for c in (host_name or AVAHI_HOSTNAME).strip() if c.isalnum() or c == "-") or AVAHI_HOSTNAME
+    return (
+        "[server]\n"
+        f"host-name={safe_host}\n"
+        "domain-name=local\n"
+        "use-ipv4=yes\n"
+        "use-ipv6=no\n"
+        f"{iface_directive}\n"
+        "enable-dbus=no\n"
+        "disallow-other-stacks=no\n"
+        "cache-entries-max=0\n"
+        "ratelimit-interval-usec=1000000\n"
+        "ratelimit-burst=1000\n"
+        "\n"
+        "[wide-area]\n"
+        "enable-wide-area=no\n"
+        "\n"
+        "[publish]\n"
+        "publish-addresses=yes\n"
+        "publish-hinfo=no\n"
+        "publish-workstation=no\n"
+        "publish-domain=no\n"
+        "publish-aaaa-on-ipv4=no\n"
+        "publish-a-on-ipv6=no\n"
+        "\n"
+        "[reflector]\n"
+        "enable-reflector=no\n"
+        "\n"
+        "[rlimits]\n"
+    )
+
+
+def write_avahi_daemon_conf(
+    lan_interfaces: Iterable[str] | None = None,
+    *,
+    conf_path: Path = AVAHI_DAEMON_CONF_PATH,
+    host_name: str = AVAHI_HOSTNAME,
+) -> tuple[Path | None, list[str]]:
+    """Generate and persist /etc/avahi/avahi-daemon.conf bound only to real LAN interfaces."""
+    ifaces = list(lan_interfaces) if lan_interfaces is not None else list(detect_network_info().get("lan_interfaces", []))
+    content = render_avahi_daemon_conf(ifaces, host_name=host_name)
+    try:
+        conf_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = conf_path.read_text(encoding="utf-8") if conf_path.exists() else None
+        if existing != content:
+            conf_path.write_text(content, encoding="utf-8")
+            logger.info(
+                "Updated %s (host-name=%s, allow-interfaces=%s)",
+                conf_path,
+                host_name,
+                ",".join(ifaces) if ifaces else "<deny virtual fallback>",
+            )
+        return conf_path, ifaces
+    except OSError as exc:
+        logger.warning("Could not write %s: %s", conf_path, exc)
+        return None, ifaces
 
 
 def avahi_service_path_for_queue(queue_name: str, services_dir: Path = AVAHI_SERVICES_DIR) -> Path:
@@ -36,6 +108,110 @@ def cleanup_legacy_avahi_service(services_dir: Path = AVAHI_SERVICES_DIR) -> Non
         pass
 
 
+def cleanup_stale_avahi_services(
+    active_queues: Iterable[str],
+    services_dir: Path = AVAHI_SERVICES_DIR,
+) -> list[str]:
+    """Remove any orphaned or legacy .service files in /etc/avahi/services not belonging to active queues."""
+    keep_names = {avahi_service_path_for_queue(q, services_dir).name for q in active_queues}
+    removed: list[str] = []
+    if not services_dir.exists():
+        return removed
+    for entry in services_dir.glob("*.service"):
+        if entry.name not in keep_names:
+            try:
+                entry.unlink(missing_ok=True)
+                removed.append(entry.name)
+            except OSError as exc:
+                logger.debug("Could not remove stale Avahi service %s: %s", entry, exc)
+    if removed:
+        logger.info("Removed stale Avahi service files: %s", ", ".join(removed))
+    return removed
+
+
+async def check_avahi_running() -> bool:
+    """Return True if avahi-daemon is currently alive."""
+    avahi_bin = shutil.which("avahi-daemon")
+    if not avahi_bin:
+        return False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            avahi_bin,
+            "--check",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        rc = await asyncio.wait_for(proc.wait(), timeout=4.0)
+        return rc == 0
+    except Exception:
+        return False
+
+
+async def reload_avahi_daemon() -> bool:
+    """Send SIGHUP via `avahi-daemon --reload` so updated static .service XMLs take effect immediately."""
+    avahi_bin = shutil.which("avahi-daemon")
+    if not avahi_bin:
+        return False
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            avahi_bin,
+            "--reload",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        if proc.returncode == 0:
+            logger.debug("Reloaded avahi-daemon static services")
+            return True
+        logger.debug("avahi-daemon --reload returned %s: %s", proc.returncode, stderr.decode("utf-8", errors="ignore").strip())
+        return False
+    except Exception as exc:
+        logger.debug("avahi-daemon --reload failed: %s", exc)
+        return False
+
+
+async def restart_avahi_daemon() -> bool:
+    """Cleanly restart avahi-daemon in no-dbus coexist mode (used by watchdog auto-heal)."""
+    avahi_bin = shutil.which("avahi-daemon")
+    if not avahi_bin:
+        return False
+    try:
+        kill_proc = await asyncio.create_subprocess_exec(
+            avahi_bin,
+            "--kill",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(kill_proc.wait(), timeout=4.0)
+    except Exception:
+        pass
+
+    try:
+        Path("/var/run/avahi-daemon/pid").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    write_avahi_daemon_conf()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            avahi_bin,
+            "--no-drop-root",
+            "--no-rlimits",
+            "--daemonize",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        if proc.returncode == 0:
+            logger.info("avahi-daemon started/restarted cleanly")
+            return True
+        logger.warning("avahi-daemon restart failed (%s): %s", proc.returncode, stderr.decode("utf-8", errors="ignore").strip())
+        return False
+    except Exception as exc:
+        logger.warning("avahi-daemon restart exception: %s", exc)
+        return False
+
+
 def _extract_vendor_and_model(make_and_model: str | None) -> tuple[str, str]:
     text = (make_and_model or "").strip()
     if not text:
@@ -53,6 +229,7 @@ def build_mdns_txt_records(
     make_and_model: str | None = None,
     supports_color: bool | None = None,
     supports_duplex: bool | None = None,
+    printer_uuid: str | None = None,
 ) -> dict[str, str]:
     """Return RFC 6763 / Mopria / AirPrint TXT records for any managed IPP printer."""
     host_ip = lan_ip or detect_network_info()["lan_ip"]
@@ -79,6 +256,9 @@ def build_mdns_txt_records(
     product_str = (make_and_model or cfg.printer_name or "IPP Everywhere Printer").strip()
     mfg, mdl = _extract_vendor_and_model(make_and_model or cfg.printer_name)
     urf_val = "W8,SRGB24,CP1,RS600,DM1,PQ4" if color_flag else "W8,CP1,RS600,DM1,PQ4"
+    effective_uuid = (printer_uuid or cfg.printer_uuid).strip()
+    if effective_uuid.lower().startswith("urn:uuid:"):
+        effective_uuid = effective_uuid[len("urn:uuid:") :]
 
     return {
         "txtvers": "1",
@@ -99,7 +279,7 @@ def build_mdns_txt_records(
         "Scan": "T" if cfg.escl_enabled else "F",
         "PaperMax": "legal-A4",
         "kind": "document,envelope,photo",
-        "UUID": cfg.printer_uuid,
+        "UUID": effective_uuid,
         "adminurl": admin_url,
     }
 
@@ -111,14 +291,16 @@ def render_avahi_service_xml(
     make_and_model: str | None = None,
     supports_color: bool | None = None,
     supports_duplex: bool | None = None,
+    printer_uuid: str | None = None,
 ) -> str:
-    """Render an Avahi .service XML file advertising _ipp._tcp and _universal._sub._ipp._tcp."""
+    """Render an Avahi .service XML file advertising _ipp._tcp and _universal._sub._ipp._tcp over IPv4."""
     txt = build_mdns_txt_records(
         cfg,
         lan_ip=lan_ip,
         make_and_model=make_and_model,
         supports_color=supports_color,
         supports_duplex=supports_duplex,
+        printer_uuid=printer_uuid,
     )
     txt_lines = "\n".join(
         f"    <txt-record>{escape(k)}={escape(v)}</txt-record>" for k, v in txt.items()
@@ -128,7 +310,7 @@ def render_avahi_service_xml(
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
 <service-group>
   <name replace-wildcards="no">{service_name}</name>
-  <service>
+  <service protocol="ipv4">
     <type>_ipp._tcp</type>
     <subtype>_universal._sub._ipp._tcp</subtype>
     <port>{cfg.cups_port}</port>
@@ -145,8 +327,9 @@ def write_avahi_service_file(
     make_and_model: str | None = None,
     supports_color: bool | None = None,
     supports_duplex: bool | None = None,
+    printer_uuid: str | None = None,
 ) -> Path | None:
-    """Write the per-queue Avahi XML service file if the directory exists or can be created."""
+    """Write the per-queue Avahi XML service file idempotently (only when content actually changed)."""
     target = path or avahi_service_path_for_queue(cfg.queue_name)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +338,14 @@ def write_avahi_service_file(
             make_and_model=make_and_model,
             supports_color=supports_color,
             supports_duplex=supports_duplex,
+            printer_uuid=printer_uuid,
         )
+        if target.exists():
+            try:
+                if target.read_text(encoding="utf-8") == xml_content:
+                    return target
+            except OSError:
+                pass
         target.write_text(xml_content, encoding="utf-8")
         logger.info("Wrote Avahi Mopria/AirPrint service XML to %s", target)
         return target
@@ -271,11 +461,15 @@ class ZeroconfFallbackBroadcaster:
         make_and_model: str | None = None,
         supports_color: bool | None = None,
         supports_duplex: bool | None = None,
+        printer_uuid: str | None = None,
+        force: bool = False,
     ) -> None:
-        if not self.cfg.enable_mdns or self.cfg.avahi_active:
+        if not self.cfg.enable_mdns or (self.cfg.avahi_active and not force):
+            return
+        if self.active:
             return
         try:
-            from zeroconf import ServiceInfo
+            from zeroconf import IPVersion, ServiceInfo
             from zeroconf.asyncio import AsyncZeroconf
 
             net = detect_network_info()
@@ -292,13 +486,13 @@ class ZeroconfFallbackBroadcaster:
                     make_and_model=make_and_model,
                     supports_color=supports_color,
                     supports_duplex=supports_duplex,
+                    printer_uuid=printer_uuid,
                 ).items()
             }
-            safe_host = net["hostname"].split(".")[0] or "paper-printer"
-            server_name = f"{safe_host}.local."
+            server_name = f"{AVAHI_HOSTNAME}.local."
             addr = socket.inet_aton(lan_ip)
 
-            self._azc = AsyncZeroconf()
+            self._azc = AsyncZeroconf(interfaces=[lan_ip], ip_version=IPVersion.V4Only)
             primary = ServiceInfo(
                 type_="_ipp._tcp.local.",
                 name=f"{self.cfg.printer_name}._ipp._tcp.local.",

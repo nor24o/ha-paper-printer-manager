@@ -1,5 +1,5 @@
 name: "Paper Printer Manager"
-version: "1.4.0"
+version: "1.4.1"
 slug: "paper_printer_manager"
 description: "Universal Multi-Printer Central Print & Scan Manager (HP, Canon, Epson, Brother, Xerox, Kyocera, Ricoh, Samsung) with native Android/Mopria/AirPrint discovery, Tailscale remote printing, job history/archival, and local or remote FTP scans."
 url: "https://github.com/nor24o/ha-paper-printer-manager"

@@ -40,3 +40,11 @@ Universal **Multi-Printer** Central Print & Scan Manager for **any network print
 | `archive_enabled` | `true` | Save a copy of printed documents for preview and 1-click reprint |
 | `hold_new_jobs_by_default` | `false` | Hold incoming jobs until manually approved & released |
 | `api_token` | `""` | Optional Bearer token for external API calls (HA Ingress is always allowed) |
+
+## Android Printing Tips (Default Print Service)
+
+- Paper Printer Manager persists CUPS queues and synchronizes a permanent UUID between CUPS IPP and Avahi mDNS (`paper-printer-hub.local`, LAN-only interface binding), with an automatic 30-second watchdog that recovers `cupsd`, `avahi-daemon`, and accidentally stopped queues.
+- If Android previously cached duplicate or greyed-out printers from an older version, perform a one-time refresh on your phone after upgrading:
+  1. Go to **Android Settings → Connections → More connection settings → Printing → Default Print Service**, toggle it **Off → On** (or remove old saved entries under **Default Print Service → ⋮ → Add printer / Saved printers**).
+  2. If old greyed-out entries still appear, open **Android Settings → Apps → Show system apps → Print Spooler → Storage → Clear cache** (and **Clear data** if needed), then reopen Print.
+  3. On Samsung / Android devices with aggressive battery saving, set **Default Print Service** battery usage to **Unrestricted** if mDNS discovery sleeps in the background.

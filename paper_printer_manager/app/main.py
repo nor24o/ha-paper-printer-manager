@@ -17,12 +17,24 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .config import AppConfig, detect_network_info, is_tailscale_ip, query_supervisor_ingress_port
-from .cups_manager import CupsPrintManager, text_to_pdf
-from .database import Database
+from .cups_manager import (
+    CUPS_PRINTERS_CONF_PATH,
+    CupsPrintManager,
+    is_cups_daemon_running,
+    restore_cups_state,
+    start_cups_daemon,
+    text_to_pdf,
+)
+from .database import Database, utc_now_iso
 from .escl_scanner import EsclScannerClient
 from .ftp_receiver import FtpScanReceiver
 from .ha_notifier import HomeAssistantNotifier
-from .mdns_manager import discover_network_printers
+from .mdns_manager import (
+    AVAHI_HOSTNAME,
+    check_avahi_running,
+    discover_network_printers,
+    restart_avahi_daemon,
+)
 from .printer_fleet import ManagedPrinter, PrinterFleetManager
 from .remote_ftp_scans import RemoteFtpScansManager
 from .scans_manager import ScansManager
@@ -167,6 +179,16 @@ class ManagerContext:
         self.ftp: FtpScanReceiver | None = None
         self._tasks: list[asyncio.Task[Any]] = []
         self._stop_event = asyncio.Event()
+        self.daemon_status: dict[str, Any] = {
+            "cupsd_running": False,
+            "avahi_running": bool(cfg.avahi_active),
+            "avahi_hostname": f"{AVAHI_HOSTNAME}.local",
+            "avahi_interfaces": [],
+            "cupsd_restarts": 0,
+            "avahi_restarts": 0,
+            "queue_recoveries": 0,
+            "last_watchdog_check": None,
+        }
 
     @property
     def cups(self) -> CupsPrintManager:
@@ -217,6 +239,7 @@ class ManagerContext:
             self._tasks.append(asyncio.create_task(self._cups_sync_loop(), name="cups-sync"))
             self._tasks.append(asyncio.create_task(self._hardware_poll_loop(), name="hardware-poll"))
             self._tasks.append(asyncio.create_task(self._scans_watch_loop(), name="scans-watch"))
+            self._tasks.append(asyncio.create_task(self._daemon_watchdog_loop(), name="daemon-watchdog"))
 
     async def shutdown(self) -> None:
         self._stop_event.set()
@@ -279,6 +302,60 @@ class ManagerContext:
             except asyncio.TimeoutError:
                 pass
 
+    async def _daemon_watchdog_loop(self) -> None:
+        """Continuously verify cupsd, avahi-daemon, and CUPS queue health so Android/iOS printers never go unavailable."""
+        while not self._stop_event.is_set():
+            try:
+                net = detect_network_info()
+                self.daemon_status["avahi_interfaces"] = net.get("lan_interfaces", [])
+
+                # 1. Keep cupsd alive
+                cups_up = await is_cups_daemon_running()
+                if not cups_up and any(mp.cups.cups_available for mp in self.fleet.printers.values()):
+                    logger.warning("Watchdog detected cupsd stopped; restarting scheduler...")
+                    if not CUPS_PRINTERS_CONF_PATH.exists():
+                        restore_cups_state(self.cfg.cups_persist_dir)
+                    cups_up = await start_cups_daemon()
+                    if cups_up:
+                        self.daemon_status["cupsd_restarts"] += 1
+                        await self.db.log_activity("system", "Watchdog automatically restarted CUPS scheduler")
+                        await self.fleet.sync_cups_uuids_and_persist(allow_cups_restart=True)
+                self.daemon_status["cupsd_running"] = cups_up
+
+                # 2. Auto-heal any accidentally stopped/rejecting CUPS queue (e.g. after printer deep sleep)
+                if cups_up:
+                    health_results = await self.fleet.ensure_all_queues_healthy()
+                    healed_count = sum(1 for r in health_results if r.get("healed"))
+                    if healed_count:
+                        self.daemon_status["queue_recoveries"] += healed_count
+
+                # 3. Keep Avahi mDNS alive (or fall back cleanly to Python zeroconf)
+                if self.cfg.enable_mdns:
+                    if self.cfg.avahi_active:
+                        avahi_up = await check_avahi_running()
+                        if not avahi_up:
+                            logger.warning("Watchdog detected avahi-daemon stopped; restarting...")
+                            avahi_up = await restart_avahi_daemon()
+                            if avahi_up:
+                                self.daemon_status["avahi_restarts"] += 1
+                                await self.fleet.sync_avahi_services(reload_daemon=True)
+                                await self.db.log_activity("system", "Watchdog automatically restarted Avahi mDNS daemon")
+                            else:
+                                logger.warning("Avahi restart failed; switching to Python zeroconf fallback")
+                                self.cfg.avahi_active = False
+                                await self.fleet.activate_zeroconf_fallback()
+                        self.daemon_status["avahi_running"] = avahi_up
+                    else:
+                        self.daemon_status["avahi_running"] = False
+
+                self.daemon_status["last_watchdog_check"] = utc_now_iso()
+            except Exception as exc:
+                logger.debug("Daemon watchdog error: %s", exc)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=30.0)
+            except asyncio.TimeoutError:
+                pass
+
     def build_connection_info(self, mp: ManagedPrinter | None = None) -> dict[str, Any]:
         target = mp or self.fleet.resolve(None)
         net = detect_network_info()
@@ -303,6 +380,10 @@ class ManagerContext:
             **urls,
             "mdns_enabled": self.cfg.enable_mdns,
             "mdns_backend": self.fleet.mdns_backend_status(),
+            "daemons": {
+                **self.daemon_status,
+                "avahi_interfaces": self.daemon_status.get("avahi_interfaces") or net.get("lan_interfaces", []),
+            },
             "ftp": (
                 {
                     "mode": "remote_ftp",
@@ -469,6 +550,8 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
     async def resync_printer_cups(printer_id: int) -> dict[str, Any]:
         mp = resolve_printer(printer_id)
         res = await mp.cups.ensure_cups_queue(force_reconfigure=True)
+        await ctx.fleet.sync_cups_uuids_and_persist(allow_cups_restart=True)
+        await ctx.fleet.sync_avahi_services(reload_daemon=ctx.cfg.avahi_active)
         await ctx.db.log_activity("system", f"[{mp.name}] CUPS queue resync: {res.get('message')}")
         return res
 
@@ -588,6 +671,8 @@ def create_app(cfg: AppConfig | None = None, *, start_background: bool = True) -
     async def resync_cups(printer_id: int | None = Query(default=None)) -> dict[str, Any]:
         mp = resolve_printer(printer_id)
         res = await mp.cups.ensure_cups_queue(force_reconfigure=True)
+        await ctx.fleet.sync_cups_uuids_and_persist(allow_cups_restart=True)
+        await ctx.fleet.sync_avahi_services(reload_daemon=ctx.cfg.avahi_active)
         await ctx.db.log_activity("system", f"[{mp.name}] CUPS queue resync: {res.get('message')}")
         return res
 
